@@ -11,6 +11,7 @@
 //   2. 本脚本挂到狗根节点（或任意物体），client 拖进去
 //   3. 进 Play 就能看到它在走；按键 W/A/S/D 前进后退左右转，1-9 切动作
 
+using System.Collections.Generic;
 using UnityEngine;
 
 public class DogSimulator : MonoBehaviour
@@ -100,7 +101,7 @@ public class DogSimulator : MonoBehaviour
     static readonly int[] PoseRaiseHips   = { 90, 90, 55, 55 };     // 抬屁股
     static readonly int[] PoseShakeRear   = { 90, 90, 120, 120 };   // 伸懒腰2
 
-    enum Mode { Pose, Gait, Wave }
+    enum Mode { Pose, Gait, Wave, Program }
 
     Mode _mode = Mode.Pose;
     readonly float[] _cur = { 90f, 90f, 90f, 90f };
@@ -122,6 +123,12 @@ public class DogSimulator : MonoBehaviour
     float _yaw;
     bool _running;
     bool _playedOnce;
+    // 关键帧程序（照抄固件的扫角动画）
+    struct KF { public int a0, a1, a2, a3; public float ms; }
+    readonly List<KF> _prog = new List<KF>();
+    int _progIdx;
+    float _progT;
+    int _p0, _p1, _p2, _p3;   // 当前起点
     float _holdMs;      // 瞬时动作保持时长，到点自动回站立
     float _holdT;   // 外部已经 Play 过，Start 就不要再覆盖成 startAction
 
@@ -222,28 +229,28 @@ public class DogSimulator : MonoBehaviour
                 StartPose(PoseProne);
                 break;
             case "stretch":
-                StartPose(PoseStretch); HoldThenStand(1200f);
+                ProgramStretch();
                 break;
             case "swing":
-                StartPose(PoseSwing); HoldThenStand(1200f);
+                ProgramSwing();
                 break;
             case "scratch":
-                StartPose(PoseScratch); HoldThenStand(1200f);
+                ProgramScratch();
                 break;
             case "kneel":
-                StartPose(PoseKneel); HoldThenStand(1200f);
+                ProgramKneel();
                 break;
             case "front_prone":
-                StartPose(PoseFrontProne); HoldThenStand(1200f);
+                ProgramFrontProne();
                 break;
             case "sway":
-                StartPose(PoseSway); HoldThenStand(1200f);
+                ProgramSway();
                 break;
             case "raise_hips":
-                StartPose(PoseRaiseHips); HoldThenStand(1200f);
+                ProgramRaiseHips();
                 break;
             case "shake_back_legs":
-                StartPose(PoseShakeRear); HoldThenStand(1200f);
+                ProgramShakeBackLegs();
                 break;
             default:
                 StartPose(PoseStand);
@@ -283,6 +290,126 @@ public class DogSimulator : MonoBehaviour
     {
         _holdMs = ms;
         _holdT = 0f;
+    }
+
+    // ================= 关键帧程序：角度与顺序照抄固件 caiyu_actionments.cc =================
+
+    void ProgBegin()
+    {
+        _prog.Clear();
+        _progIdx = 0;
+        _progT = 0f;
+        _mode = Mode.Program;
+        _p0 = Mathf.RoundToInt(_cur[0]);
+        _p1 = Mathf.RoundToInt(_cur[1]);
+        _p2 = Mathf.RoundToInt(_cur[2]);
+        _p3 = Mathf.RoundToInt(_cur[3]);
+    }
+
+    void KFAdd(int a0, int a1, int a2, int a3, float ms)
+    {
+        KF k;
+        k.a0 = a0; k.a1 = a1; k.a2 = a2; k.a3 = a3; k.ms = ms;
+        _prog.Add(k);
+    }
+
+    /// <summary>伸懒腰：前腿 90→10→90，后腿 90→170→90（固件 DoStretch）</summary>
+    void ProgramStretch()
+    {
+        ProgBegin();
+        KFAdd(10, 10, 90, 90, 1200f);
+        KFAdd(90, 90, 90, 90, 1200f);
+        KFAdd(90, 90, 170, 170, 1200f);
+        KFAdd(90, 90, 90, 90, 1200f);
+        // DoLStretch：左右交替前伸
+        KFAdd(90, 20, 110, 110, 900f);
+        KFAdd(20, 90, 110, 110, 900f);
+        KFAdd(90, 90, 90, 90, 700f);
+    }
+
+    /// <summary>左右摇摆（跳舞1）：左腿 30↔90，右腿取 120-左（固件 DoSwing）</summary>
+    void ProgramSwing()
+    {
+        ProgBegin();
+        for (int c = 0; c < 3; ++c)
+        {
+            KFAdd(30, 90, 30, 90, 420f);
+            KFAdd(90, 30, 90, 30, 420f);
+        }
+        KFAdd(90, 90, 90, 90, 400f);
+    }
+
+    /// <summary>前后摇摆（跳舞2）：四腿 65↔115（固件 DoSwing 的 sway 分支）</summary>
+    void ProgramSway()
+    {
+        ProgBegin();
+        for (int c = 0; c < 3; ++c)
+        {
+            KFAdd(115, 115, 115, 115, 380f);
+            KFAdd(65, 65, 65, 65, 380f);
+        }
+        KFAdd(90, 90, 90, 90, 400f);
+    }
+
+    /// <summary>挠痒：先摆成 (90,180,0,0)，再左后腿 0↔45 五次（固件 DoScratch）</summary>
+    void ProgramScratch()
+    {
+        ProgBegin();
+        KFAdd(90, 180, 0, 0, 700f);
+        for (int i = 0; i < 5; ++i)
+        {
+            KFAdd(90, 180, 45, 0, 160f);
+            KFAdd(90, 180, 0, 0, 160f);
+        }
+        KFAdd(90, 90, 90, 90, 500f);
+    }
+
+    /// <summary>跪拜：前腿 90↔20 两次（固件 DoKneel）</summary>
+    void ProgramKneel()
+    {
+        ProgBegin();
+        KFAdd(90, 90, 20, 20, 500f);
+        for (int i = 0; i < 2; ++i)
+        {
+            KFAdd(20, 20, 20, 20, 450f);
+            KFAdd(90, 90, 20, 20, 450f);
+        }
+        KFAdd(90, 90, 90, 90, 500f);
+    }
+
+    /// <summary>前趴：四腿归零（固件 DoFrontProne）</summary>
+    void ProgramFrontProne()
+    {
+        ProgBegin();
+        KFAdd(0, 0, 0, 0, 900f);
+        KFAdd(0, 0, 0, 0, 700f);
+        KFAdd(90, 90, 90, 90, 800f);
+    }
+
+    /// <summary>抬屁股：前腿降到 20，再抖动 +8（固件 DoRaiseHips）</summary>
+    void ProgramRaiseHips()
+    {
+        ProgBegin();
+        KFAdd(20, 20, 90, 90, 500f);
+        for (int i = 0; i < 2; ++i)
+        {
+            KFAdd(28, 28, 90, 90, 150f);
+            KFAdd(20, 20, 90, 90, 150f);
+        }
+        KFAdd(90, 90, 90, 90, 500f);
+    }
+
+    /// <summary>伸懒腰2：前腿 56、后腿 141，再抖 +8（固件 DoShakeBackLegs）</summary>
+    void ProgramShakeBackLegs()
+    {
+        ProgBegin();
+        KFAdd(56, 56, 141, 141, 600f);
+        for (int i = 0; i < 4; ++i)
+        {
+            KFAdd(56, 56, 149, 149, 120f);
+            KFAdd(56, 56, 141, 141, 120f);
+        }
+        KFAdd(90, 90, 90, 90, 500f);
     }
 
     void StartPose(int[] target)
@@ -354,6 +481,25 @@ public class DogSimulator : MonoBehaviour
                 for (int i = 0; i < 4; ++i)
                 {
                     _cur[i] = Mathf.Lerp(a[i], b[i], k);
+                }
+                break;
+            }
+
+            case Mode.Program:
+            {
+                if (_progIdx >= _prog.Count) { Play("stand"); break; }
+                KF k = _prog[_progIdx];
+                _progT += ms;
+                float kk = Mathf.Clamp01(_progT / Mathf.Max(1f, k.ms));
+                _cur[0] = Mathf.Lerp(_p0, k.a0, Smooth(kk));
+                _cur[1] = Mathf.Lerp(_p1, k.a1, Smooth(kk));
+                _cur[2] = Mathf.Lerp(_p2, k.a2, Smooth(kk));
+                _cur[3] = Mathf.Lerp(_p3, k.a3, Smooth(kk));
+                if (kk >= 1f)
+                {
+                    _p0 = k.a0; _p1 = k.a1; _p2 = k.a2; _p3 = k.a3;
+                    _progIdx++;
+                    _progT = 0f;
                 }
                 break;
             }
