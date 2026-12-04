@@ -47,39 +47,38 @@ public class DogTelemetry
     public int[] legs;      // 左前、右前、左后、右后（逻辑角 0-180，90 = 中立）
     public int[] trims;     // 每条腿的微调 ±20
     public DogLamp lamp;
-}//这些都是与esp的BuildTelemetryJson严格对齐
+}
 
 public class DogClient : MonoBehaviour
 {
     [Header("连接")]
-    [Tooltip("设备 IP，串口日志里 control page 那行的地址")]//这些都是用来说明的
-    public string deviceHost = "192.168.1.23";//传入你的局域网地址，在外部都可以修改
-    public int port = 80;//端口号，一般不用动
-    [Range(1, 30)] public int telemetryHz = 20;//订阅遥测帧率
-    public bool autoReconnect = true;//是否尝试重连
+    [Tooltip("设备 IP，串口日志里 control page 那行的地址")]
+    public string deviceHost = "192.168.1.23";
+    public int port = 80;
+    [Range(1, 30)] public int telemetryHz = 20;
+    public bool autoReconnect = true;
 
     [Tooltip("勾上则完全不连设备，改由 DogSimulator 注入假数据（没有硬件时用它先看效果）")]
     public bool offlineSimulation;
 
     [Header("腿（顺序：左前、右前、左后、右后）")]
-    public Transform[] legRoots = new Transform[4];//四条腿关节的Transform
+    public Transform[] legRoots = new Transform[4];
     [Tooltip("摆动轴，按**车体空间**理解，通常就是 Vector3.right（横向轴）。" +
              "换成自己美术模型后不用管髋关节的本地轴朝向，脚本会自动换算。")]
-    public Vector3 legRotationAxis = Vector3.right;//腿摆动轴，规定x轴正方向，绕这个轴前后摆动
+    public Vector3 legRotationAxis = Vector3.right;
     /// <summary>
     /// 【已废弃】代码不再读取它，只保留字段以免破坏旧场景的序列化数据。
     /// 以前用它给右腿取反，结果坐下/睡觉时右腿方向反了（左前伸、右后摆）。
     /// </summary>
     [HideInInspector] public float rightMirrorSign = 1f;
-    //下面这些到事件上面由dsh辅助编写
     [Tooltip("角度插值系数，1 = 不插值")]
-    [Range(0.05f, 1f)] public float legSmoothing = 0.35f;//lerp插值，越小越顺滑，延迟越高
+    [Range(0.05f, 1f)] public float legSmoothing = 0.35f;
 
     [Header("身体（可选）")]
     public Transform body;
     [Tooltip("0 = 关闭。>0 用前后腿角度差粗略外推身体俯仰，只是\"看起来像\"，需自己调")]
     [Range(0f, 0.05f)] public float bodyTiltGain = 0f;
-    [Range(0.02f, 1f)] public float bodySmoothing = 0.2f;//同理
+    [Range(0.02f, 1f)] public float bodySmoothing = 0.2f;
 
     [Header("灯带（可选）")]
     public Renderer[] stripRenderers;
@@ -89,77 +88,97 @@ public class DogClient : MonoBehaviour
     [Header("调试")]
     [Tooltip("WASD/方向键直接发 drive，方便没有 UI 时验证")]
     public bool enableKeyboardDebug;
-    public bool logMessages;//收到遥测json打印到console，调试用
+    public bool logMessages;
 
     // ---- 事件 ----
     /// <summary>每收到一帧快照（主线程回调）。</summary>
-    public event Action<DogTelemetry> TelemetryReceived;//收到一帧遥测
+    public event Action<DogTelemetry> TelemetryReceived;
     /// <summary>action 字段发生变化。</summary>
-    public event Action<string> ActionChanged;//动作切换
+    public event Action<string> ActionChanged;
     /// <summary>emotion 字段发生变化。</summary>
-    public event Action<string> EmotionChanged;//表情切换
+    public event Action<string> EmotionChanged;
     /// <summary>连接状态文字变化。</summary>
-    public event Action<string> StatusChanged;//连接状态变换
-    //用于解耦，别的脚本可以订阅
-    public DogTelemetry Latest { get; private set; }//只读，外部脚本拿到最新一帧的遥测数据
-    public string Status { get; private set; } = "未连接";//当前连接状态
-    public bool Connected => _ws != null && _ws.State == WebSocketState.Open;//判断web是否联通
+    public event Action<string> StatusChanged;
+
+    public DogTelemetry Latest { get; private set; }
+    public string Status { get; private set; } = "未连接";
+    public bool Connected => _ws != null && _ws.State == WebSocketState.Open;
 
     // 状态文字是网络线程写的，这里暂存一下，主线程 Update 再落到 Status 并发事件，
     // 避免在后台线程触发 Unity API。
-    volatile string _statusPending;//告诉编译器，该变量被多线程调用，不要优化
+    volatile string _statusPending;
 
-    ClientWebSocket _ws;//web客户端实例
-    CancellationTokenSource _cts;//用来安全断开连接
-    readonly ConcurrentQueue<string> _inbox = new ConcurrentQueue<string>();//收件箱，接受json字符串
-    readonly ConcurrentQueue<string> _outbox = new ConcurrentQueue<string>();//主线程把要发给esp的指令发送出去
-    SemaphoreSlim _sendGate;//信号量，限制同一时刻只能有一条消息发送
-    //concurrentqueue是线程安全队列，普通队列无法跨线程读写
-    readonly float[] _legCurrent = new float[4];//腿当前的角度
-    readonly float[] _legTarget = new float[4];//从遥测包拿出来的目标角度
-    readonly float[] _legLogical = new float[4];//偏差角
-    bool _legsInitialized;//标记是否受到过第一包遥测，没收到不驱动
-    string _lastAction;//记录上一帧的动作
-    string _lastEmotion;//记录上一帧的表情，只有变化才触发事件，避免每帧重复抛事件
+    ClientWebSocket _ws;
+    CancellationTokenSource _cts;
+    readonly ConcurrentQueue<string> _inbox = new ConcurrentQueue<string>();
+    readonly ConcurrentQueue<string> _outbox = new ConcurrentQueue<string>();
+    SemaphoreSlim _sendGate;
+
+    readonly float[] _legCurrent = new float[4];
+    readonly float[] _legTarget = new float[4];
+    readonly float[] _legLogical = new float[4];
+    bool _legsInitialized;
+    string _lastAction;
+    string _lastEmotion;
     float _bodyPitch, _bodyRoll;
 
     // 美术模型自带的静止姿态与换算后的本地摆动轴（见 CaptureRestPose）
-    readonly Quaternion[] _restRot =//四条腿静止时候的localRotation
+    readonly Quaternion[] _restRot =
     {
         Quaternion.identity, Quaternion.identity, Quaternion.identity, Quaternion.identity,
     };
-    readonly Vector3[] _legAxisLocal =//把面板设置的车体摆动轴，换算到髋关节骨骼本地坐标系的轴
+    readonly Vector3[] _legAxisLocal =
     {
         Vector3.right, Vector3.right, Vector3.right, Vector3.right,
     };
-    bool _restCaptured;//标记是否采集过静止状态，用于换模型的时候用
+    bool _restCaptured;
+
+    // ------------------------------------------------------------------ 生命周期
+
+    /// <summary>
+    /// 读上次连过的 IP。必须放在 Awake：OnEnable 里就会开始连接，
+    /// 如果等到别处（比如控制面板的 Awake）才改 deviceHost，首发连接已经用旧 IP 发出去了。
+    /// </summary>
+    void Awake()
+    {
+        const string key = "dog.twin.host";
+        if (PlayerPrefs.HasKey(key))
+        {
+            string saved = PlayerPrefs.GetString(key, "");
+            if (!string.IsNullOrEmpty(saved)) deviceHost = saved;
+        }
+    }
+
     void Start()
     {
         // 腿的引用可能在编辑期才赋值，这里兜底记录一次静止姿态
         if (!_restCaptured) CaptureRestPose();
-    }//start函数是物体激活的时候调用一次，之后不再执行
-    void OnEnable()//脚本启用时候调用
+    }
+
+    // ------------------------------------------------------------------ 生命周期
+
+    void OnEnable()
     {
-        if (offlineSimulation)//如果勾选了离线模式直接返回
+        if (offlineSimulation)
         {
             SetStatus("离线模拟（未连设备）");
             return;
         }
         _cts = new CancellationTokenSource();
-        _ = Task.Run(() => ConnectionLoop(_cts.Token));//启动异步循环，在后台线程跑
+        _ = Task.Run(() => ConnectionLoop(_cts.Token));
     }
 
-    void OnDisable()//脚本禁用，或者物体销毁的时候调用
+    void OnDisable()
     {
-        try { _cts?.Cancel(); } catch { }//取消发送消息
-        try { _ws?.Abort(); } catch { }//关闭web
+        try { _cts?.Cancel(); } catch { }
+        try { _ws?.Abort(); } catch { }
         _cts?.Dispose();
         _cts = null;
-        _ws = null;//清空引用
-        if (!offlineSimulation) SetStatus("未连接");//非离线模式，状态设置为未连接
+        _ws = null;
+        if (!offlineSimulation) SetStatus("未连接");
     }
 
-    void Update()//每帧调用
+    void Update()
     {
         var pending = _statusPending;
         if (pending != null)
@@ -167,37 +186,46 @@ public class DogClient : MonoBehaviour
             _statusPending = null;
             Status = pending;
             StatusChanged?.Invoke(pending);
-        }//更新状态触发事件
-        int budget = 8;//设定每帧最多处理8条json，防止主线程卡死
-        while ((budget--)> 0 && _inbox.TryDequeue(out string json))//从线程队列里面取出消息，交给该函数解析
+        }
+
+        // 每帧最多消费若干条，避免一次网络突发把帧率打崩
+        int budget = 8;
+        while (budget-- > 0 && _inbox.TryDequeue(out string json))
         {
             HandleMessage(json);
         }
 
         ApplyLegs();
-        ApplyBody();//更新腿和机身
+        ApplyBody();
 
         // 键盘只用于"遥控真狗"；离线模拟时由 DogSimulator 自己处理按键
         if (enableKeyboardDebug && Connected) HandleDebugKeys();
     }
-    void HandleMessage(string json)//处理消息函数
+
+    // ------------------------------------------------------------------ 收消息
+
+    void HandleMessage(string json)
     {
-        if (logMessages) Debug.Log("[caiyu] " + json);//打印原始json，体哦啊是用
+        if (logMessages) Debug.Log("[caiyu] " + json);
 
         // 延迟探测的应答要先处理（它在 telemetry 过滤之前，否则会被丢掉）
-        if (json.IndexOf("\"pong\"", StringComparison.Ordinal) >= 0)//先处理是不是pong延迟应答包，二进制比对，看是否有pong
+        if (json.IndexOf("\"pong\"", StringComparison.Ordinal) >= 0)
         {
             HandlePong();
-            return;//心跳包，用来查看是否还在连接
+            return;
         }
-        // 快速过滤：只有 telemetry 需要逐帧解析，这个是用来解析狗的运动
-        if (json.IndexOf("\"telemetry\"", StringComparison.Ordinal) < 0) return;//同理
+
+        // 快速过滤：只有 telemetry 需要逐帧解析
+        if (json.IndexOf("\"telemetry\"", StringComparison.Ordinal) < 0) return;
+
         DogTelemetry t;
-        try { t = JsonUtility.FromJson<DogTelemetry>(json); }//尝试接受json文件
+        try { t = JsonUtility.FromJson<DogTelemetry>(json); }
         catch (Exception e) { Debug.LogWarning("[caiyu] 解析失败: " + e.Message); return; }
         if (t == null || t.type != "telemetry") return;
+
         ApplyTelemetry(t);
     }
+
     /// <summary>
     /// 离线模拟入口：DogSimulator 直接塞一帧假数据进来，跳过 JSON 序列化，
     /// 后面走的完全是和真机一样的通路（腿、身体、灯光、事件）。
@@ -211,81 +239,97 @@ public class DogClient : MonoBehaviour
 
     void ApplyTelemetry(DogTelemetry t)
     {
-        Latest = t;//保存到这个只读里面
+        Latest = t;
 
-        if (t.action != _lastAction)//对比上一帧的动作，不同往下走
+        if (t.action != _lastAction)
         {
             _lastAction = t.action;
             ActionChanged?.Invoke(t.action);
         }
-        if (t.emotion != _lastEmotion)//对比上一帧的表情
+        if (t.emotion != _lastEmotion)
         {
             _lastEmotion = t.emotion;
             EmotionChanged?.Invoke(t.emotion);
         }
 
-        for (int i = 0; i < 4; ++i)//循环四条腿，速出目标旋转角度，逻辑角度，存到数组中
+        for (int i = 0; i < 4; ++i)
         {
             _legTarget[i] = TargetDegrees(t, i);
             _legLogical[i] = LogicalDegrees(t, i);
         }
-        _legsInitialized = true;//标记收到遥测
+        _legsInitialized = true;
 
-        ApplyLamp(t.lamp);//更新灯带
-        TelemetryReceived?.Invoke(t);//灯带事件
+        ApplyLamp(t.lamp);
+        TelemetryReceived?.Invoke(t);
     }
 
-   //用来转换为unity模型骨骼用的逻辑旋转角，在硬件中90°代表中立，在unity中0°代表中立，所以最后要减去90度；
+    /// <summary>
+    /// 逻辑角偏差 φ = (角度 + 微调) - 90，未经左右镜像。
+    /// 正 = 腿向前摆，0 = 竖直，±90 = 水平。身体求解器（DogBodySolver）用它算足端。
+    /// </summary>
     float LogicalDegrees(DogTelemetry t, int index)
     {
-        int raw = (t.legs != null && t.legs.Length > index) ? t.legs[index] : 90;//从遥测包里面拿到这条腿的初始角度
-        int trim = (t.trims != null && t.trims.Length > index) ? t.trims[index] : 0;//拿到校准微调角度。
+        int raw = (t.legs != null && t.legs.Length > index) ? t.legs[index] : 90;
+        int trim = (t.trims != null && t.trims.Length > index) ? t.trims[index] : 0;
         return raw + trim - 90f;
     }
 
-   //模型转到目标角度，就要用换算出来的逻辑角
+    /// <summary>
+    /// 把设备逻辑角换算成 Unity 里绕髋部横轴的旋转角。
+    ///
+    /// 设备推的 legs 是**逻辑角**（舵机镜像之前的值），左右两侧本来就对称；
+    /// Unity 里四条腿都绕同一根世界右轴转，所以"旋转角 = 逻辑偏差角"，**不再分左右取反**。
+    ///
+    /// 早期版本这里乘了 rightMirrorSign（默认 -1），导致坐下/睡觉时右腿往反方向摆
+    /// （左前腿前伸、右前腿后摆）。那个开关已废弃，见下面被标记为 Obsolete 的字段。
+    /// </summary>
     float TargetDegrees(DogTelemetry t, int index) => LogicalDegrees(t, index);
 
     /// <summary>第 index 条腿的逻辑角偏差（度），顺序 LF, RF, LB, RB。</summary>
-    public float LogicalDeg(int index) => (index >= 0 && index < 4) ? _legLogical[index] : 0f;//读取腿的逻辑角
+    public float LogicalDeg(int index) => (index >= 0 && index < 4) ? _legLogical[index] : 0f;
+
+    // ------------------------------------------------------------------ 表现
+
     void ApplyLegs()
     {
-        if (!_legsInitialized) return;//没收到遥测直接退出
-        if (!_restCaptured) CaptureRestPose();//采集静态信息
+        if (!_legsInitialized) return;
+        if (!_restCaptured) CaptureRestPose();
+
         for (int i = 0; i < 4 && i < legRoots.Length; ++i)
         {
             if (legRoots[i] == null) continue;
-            _legCurrent[i] = Mathf.LerpAngle(_legCurrent[i], _legTarget[i], legSmoothing);//按平滑插值向目标角度靠近
+            _legCurrent[i] = Mathf.LerpAngle(_legCurrent[i], _legTarget[i], legSmoothing);
             // 先套用美术模型自带的静止姿态，再叠加上角度偏差
-            legRoots[i].localRotation = _restRot[i] * Quaternion.AngleAxis(_legCurrent[i], _legAxisLocal[i]);//静态姿态*摆动旋转，angleaxis（角度，轴）
-            //这句话代表的含义先让他，旋转到自己的静止姿态，之后在根据一个轴进行摆动。可以用手臂进行模拟。
+            legRoots[i].localRotation = _restRot[i] * Quaternion.AngleAxis(_legCurrent[i], _legAxisLocal[i]);
         }
     }
-    //捕获静止姿态
-    public void CaptureRestPose()//这个是用来存储四条腿站直不动的时候本来的旋转样子，同时算好每条腿的摆动轴向
+
+    /// <summary>
+    /// 记录每条腿"静止姿态（角度 90°）"的 localRotation，以及摆动轴在该骨骼本地空间里的方向。
+    /// 换成自己做的模型后，只要腿在 90° 时是竖直的，就不必让髋关节的轴向和 Unity 世界轴一致 —— 这里会自动换算。
+    /// 换了模型/改了层级后手动调一次（或让 DogRigBaker 帮你调）。
+    /// </summary>
+    public void CaptureRestPose()
     {
         for (int i = 0; i < 4; ++i)
         {
-            Transform leg = (legRoots != null && i < legRoots.Length) ? legRoots[i] : null;//取出第i条腿的骨骼对象
-            if (leg == null)//如果为空
+            Transform leg = (legRoots != null && i < legRoots.Length) ? legRoots[i] : null;
+            if (leg == null)
             {
-                _restRot[i] = Quaternion.identity;//将他基准旋转设置为无旋转
-                _legAxisLocal[i] = legRotationAxis;//摆动轴就是原始摆动轴
+                _restRot[i] = Quaternion.identity;
+                _legAxisLocal[i] = legRotationAxis;
                 continue;
-            }//读取当前髋关节的lcoalRotation，作为静止姿态保存
+            }
 
-            _restRot[i] = leg.localRotation;//保存这条腿的基础旋转，相对于父骨骼的旋转
+            _restRot[i] = leg.localRotation;
 
             // legRotationAxis 按车体空间理解 → 转到骨骼父级空间 → 再转到骨骼本地空间
-            //理解四个空间1.机身本地空间：脚本挂载狗身上的transform，legRotationAxis代表相对于狗身子向规定的方向摆动
-            //2.世界空间，unity这个空间的坐标系
-            //3.父骨骼空间：大腿的父物体自己的局部坐标
-            //4.大腿骨骼本地空间：大腿骨骼自己的坐标系
-            Vector3 axisParent = leg.parent != null? leg.parent.InverseTransformDirection(transform.TransformDirection(legRotationAxis)): legRotationAxis;
-            //transformDirection:本地坐标到世界坐标，意义就是将自己的坐标换算成世界坐标系真正的朝向，之后inverseTransformDirection将世界方向转为父骨骼本地方向
-            //也就是换算成在父骨骼这个轴的朝向，因为腿的骨骼是相对于它的父物体旋转的
-            Vector3 axisLocal = Quaternion.Inverse(_restRot[i]) * axisParent;//得到腿在自己本地坐标系里，摆动轴的方向
-            _legAxisLocal[i] = axisLocal.sqrMagnitude < 1e-6f ? legRotationAxis : axisLocal.normalized;//保底，安全检测
+            Vector3 axisParent = leg.parent != null
+                ? leg.parent.InverseTransformDirection(transform.TransformDirection(legRotationAxis))
+                : legRotationAxis;
+
+            Vector3 axisLocal = Quaternion.Inverse(_restRot[i]) * axisParent;
+            _legAxisLocal[i] = axisLocal.sqrMagnitude < 1e-6f ? legRotationAxis : axisLocal.normalized;
         }
 
         _restCaptured = true;
