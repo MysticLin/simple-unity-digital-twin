@@ -90,6 +90,16 @@ public class DogSimulator : MonoBehaviour
     static readonly int[] PoseSleep = { 180, 180, 0, 0 };
     static readonly int[] PoseProne = { 0, 0, 180, 180 };
 
+    // 固件动作表里剩下这 8 个，模拟器用近似姿势表达，保证每个按钮都有可见反馈
+    static readonly int[] PoseStretch    = { 30, 30, 150, 150 };   // 伸懒腰
+    static readonly int[] PoseSwing      = { 115, 65, 115, 65 };   // 摇摆（对角）
+    static readonly int[] PoseScratch     = { 90, 90, 90, 25 };     // 挠痒（右后腿抬起）
+    static readonly int[] PoseKneel       = { 135, 135, 90, 90 };   // 跪拜（前腿收起）
+    static readonly int[] PoseFrontProne  = { 35, 35, 90, 90 };     // 前趴
+    static readonly int[] PoseSway        = { 65, 65, 115, 115 };   // 前后摇
+    static readonly int[] PoseRaiseHips   = { 90, 90, 55, 55 };     // 抬屁股
+    static readonly int[] PoseShakeRear   = { 90, 90, 120, 120 };   // 伸懒腰2
+
     enum Mode { Pose, Gait, Wave }
 
     Mode _mode = Mode.Pose;
@@ -111,7 +121,9 @@ public class DogSimulator : MonoBehaviour
     float _tickAcc;
     float _yaw;
     bool _running;
-    bool _playedOnce;   // 外部已经 Play 过，Start 就不要再覆盖成 startAction
+    bool _playedOnce;
+    float _holdMs;      // 瞬时动作保持时长，到点自动回站立
+    float _holdT;   // 外部已经 Play 过，Start 就不要再覆盖成 startAction
 
     // 世界位移用：模型自己的朝向与旋转中心（避免绕物体原点公转）
     DogBodySolver _solver;
@@ -209,6 +221,30 @@ public class DogSimulator : MonoBehaviour
             case "prone":
                 StartPose(PoseProne);
                 break;
+            case "stretch":
+                StartPose(PoseStretch); HoldThenStand(1200f);
+                break;
+            case "swing":
+                StartPose(PoseSwing); HoldThenStand(1200f);
+                break;
+            case "scratch":
+                StartPose(PoseScratch); HoldThenStand(1200f);
+                break;
+            case "kneel":
+                StartPose(PoseKneel); HoldThenStand(1200f);
+                break;
+            case "front_prone":
+                StartPose(PoseFrontProne); HoldThenStand(1200f);
+                break;
+            case "sway":
+                StartPose(PoseSway); HoldThenStand(1200f);
+                break;
+            case "raise_hips":
+                StartPose(PoseRaiseHips); HoldThenStand(1200f);
+                break;
+            case "shake_back_legs":
+                StartPose(PoseShakeRear); HoldThenStand(1200f);
+                break;
             default:
                 StartPose(PoseStand);
                 break;
@@ -241,6 +277,13 @@ public class DogSimulator : MonoBehaviour
     public bool Running => _running;
 
     // ------------------------------------------------------------------ 状态机
+
+    /// <summary>姿势到位后再保持 ms 毫秒，然后自动回站立（模拟固件里一次性动作的行为）</summary>
+    void HoldThenStand(float ms)
+    {
+        _holdMs = ms;
+        _holdT = 0f;
+    }
 
     void StartPose(int[] target)
     {
@@ -276,6 +319,13 @@ public class DogSimulator : MonoBehaviour
                 for (int i = 0; i < 4; ++i)
                 {
                     _cur[i] = Mathf.Lerp(_fromPose[i], _toPose[i], Smooth(_poseT));
+                }
+
+                // 瞬时动作：到位并保持够久就回站立
+                if (_holdMs > 0f && _poseT >= 1f)
+                {
+                    _holdT += ms;
+                    if (_holdT >= _holdMs) { _holdMs = 0f; Play("stand"); }
                 }
                 break;
 

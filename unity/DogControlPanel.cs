@@ -336,14 +336,9 @@ public class DogControlPanel : MonoBehaviour
             DogSimulator sim = EnsureSimulator();
             if (sim != null)
             {
-                switch (dir)
-                {
-                    case "forward": sim.Play("walk"); break;
-                    case "backward": sim.Play("walk_back"); break;
-                    case "left": sim.Play("turn_left"); break;
-                    case "right": sim.Play("turn_right"); break;
-                    default: sim.Play("stand"); break;
-                }
+                // 用 SetDrive 而不是 Play：摇杆是“按住持续”，Play 只播一拍就回站了
+                sim.SetDrive(dir);
+                if (dir == "none") sim.Play("stand");
             }
             return;
         }
