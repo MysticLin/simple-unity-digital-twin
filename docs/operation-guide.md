@@ -103,8 +103,8 @@ idf.py --version
 git clone https://github.com/Zohlz/xiaozhi-esp32-caiyudog.git caiyu-dog
 cd caiyu-dog
 
-git apply --check ".\firmware-telemetry.patch"
-git apply          ".\firmware-telemetry.patch"
+git apply --check ".\firmware/digital-twin.patch"
+git apply          ".\firmware/digital-twin.patch"
 ```
 
 ### 成功标志
