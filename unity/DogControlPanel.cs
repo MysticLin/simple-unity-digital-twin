@@ -105,6 +105,7 @@ public class DogControlPanel : MonoBehaviour
         if (client == null) client = GetComponent<DogClient>();
         if (simulator == null) simulator = GetComponent<DogSimulator>();
         if (simulator == null) simulator = FindObjectOfType<DogSimulator>();
+        if (client != null && client.offlineSimulation) EnsureSimulator();
         if (client != null && PlayerPrefs.HasKey(PrefKeyHost))
         {
             string saved = PlayerPrefs.GetString(PrefKeyHost, "");
@@ -223,10 +224,32 @@ public class DogControlPanel : MonoBehaviour
         Debug.Log("[菜鱼狗] 连接 " + client.deviceHost);
     }
 
+    /// <summary>
+    /// 确保场景里有模拟器。Dog.unity 里原本没挂 DogSimulator（只在 SampleScene 里），
+    /// 所以打包后离线模式下没人驱动模型——这里按需补一个。
+    /// </summary>
+    DogSimulator EnsureSimulator()
+    {
+        if (simulator != null) return simulator;
+
+        simulator = GetComponent<DogSimulator>();
+        if (simulator == null) simulator = FindObjectOfType<DogSimulator>();
+        if (simulator == null)
+        {
+            simulator = gameObject.AddComponent<DogSimulator>();
+            simulator.client = client;
+            Debug.Log("[菜鱼狗] 离线模式：场景里没有模拟器，已自动补一个");
+        }
+        simulator.enabled = true;
+        return simulator;
+    }
+
     void GoOffline()
     {
         client.offlineSimulation = true;
         ReconnectClient();
+        DogSimulator sim = EnsureSimulator();
+        if (sim != null) sim.Play("stand");     // 切过去先站起来，用户能立刻看到效果
         Debug.Log("[菜鱼狗] 切到离线模拟");
     }
 
@@ -299,8 +322,8 @@ public class DogControlPanel : MonoBehaviour
     {
         if (client.offlineSimulation)
         {
-            if (simulator != null) simulator.Play(id);
-            else Debug.LogWarning("[菜鱼狗] 离线模式但没有 DogSimulator，动作不会有效果");
+            DogSimulator sim = EnsureSimulator();
+            if (sim != null) sim.Play(id);
             return;
         }
         client.SendAction(id);
@@ -310,15 +333,16 @@ public class DogControlPanel : MonoBehaviour
     {
         if (client.offlineSimulation)
         {
-            if (simulator != null)
+            DogSimulator sim = EnsureSimulator();
+            if (sim != null)
             {
                 switch (dir)
                 {
-                    case "forward": simulator.Play("walk"); break;
-                    case "backward": simulator.Play("walk_back"); break;
-                    case "left": simulator.Play("turn_left"); break;
-                    case "right": simulator.Play("turn_right"); break;
-                    default: simulator.Play("stand"); break;
+                    case "forward": sim.Play("walk"); break;
+                    case "backward": sim.Play("walk_back"); break;
+                    case "left": sim.Play("turn_left"); break;
+                    case "right": sim.Play("turn_right"); break;
+                    default: sim.Play("stand"); break;
                 }
             }
             return;

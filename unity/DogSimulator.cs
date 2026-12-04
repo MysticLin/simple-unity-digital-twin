@@ -111,6 +111,7 @@ public class DogSimulator : MonoBehaviour
     float _tickAcc;
     float _yaw;
     bool _running;
+    bool _playedOnce;   // 外部已经 Play 过，Start 就不要再覆盖成 startAction
 
     // 世界位移用：模型自己的朝向与旋转中心（避免绕物体原点公转）
     DogBodySolver _solver;
@@ -134,7 +135,12 @@ public class DogSimulator : MonoBehaviour
     void Start()
     {
         _running = playOnStart;
-        Play(string.IsNullOrEmpty(startAction) ? "stand" : startAction);
+        // 运行时才挂上的模拟器：外部可能已经 Play 了（比如面板切离线时先播"站"），
+        // 这里再播一次 startAction 会把那个动作覆盖掉，表现为"点了没反应"。
+        if (!_playedOnce)
+        {
+            Play(string.IsNullOrEmpty(startAction) ? "stand" : startAction);
+        }
         Emit();   // 先给一帧，避免开局是一堆零角度
     }
 
@@ -170,6 +176,8 @@ public class DogSimulator : MonoBehaviour
     {
         if (string.IsNullOrEmpty(action)) action = "stand";
 
+        _running = true;          // 即使 playOnStart 关了，收到指令也要开始演
+        _playedOnce = true;
         _idleTimer = 0f;
         _action = action;
 
