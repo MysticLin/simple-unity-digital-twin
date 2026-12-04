@@ -47,7 +47,7 @@ plus a fix for a startup crash on ESP32-C3's single I2S controller.
 ```
 unity/            16 C# scripts (drop into Assets/)
 firmware/
-  digital-twin.patch   the firmware diff (+382 / −103)
+  digital-twin.patch   the firmware diff (+413 / −135, five files)
   files/               4 modified firmware files (full copies)
   UPSTREAM_NOTES.md    what changed and why
 docs/
@@ -58,7 +58,10 @@ docs/
 
 ## Technical highlights
 
-**1. Telemetry protocol (firmware side, +382 lines)**
+**1. Telemetry protocol (firmware side)**
+
+Four board files (+366/−125: message dispatch, per-connection subscription, dual-tick loop,
+hand-assembled JSON) plus the single-I2S audio degradation (+47/−10).
 
 - New message types: `telemetry` (subscribe, 1–30 Hz), `snapshot` (single frame)
 - **Per-connection subscription flag** — a browser that never subscribes receives nothing

@@ -1,433 +1,114 @@
---- a/main/boards/caiyu-c3/caiyu_web_server.h
-+++ b/main/boards/caiyu-c3/caiyu_web_server.h
-@@ -5,6 +5,8 @@
- #include <esp_http_server.h>
+diff --git a/main/audio/codecs/no_audio_codec.cc b/main/audio/codecs/no_audio_codec.cc
+index cf39afa..907c1bb 100644
+--- a/main/audio/codecs/no_audio_codec.cc
++++ b/main/audio/codecs/no_audio_codec.cc
+@@ -1,6 +1,7 @@
+ #include "no_audio_codec.h"
  
- #include <cstddef>
-+#include <cstdint>
-+#include <mutex>
- #include <string>
- 
- #include "device_state.h"
-@@ -32,10 +34,24 @@
- 
-     void SyncChatState();
- 
-+    /**
-+     * 把一帧姿态快照推给"订阅了遥测"的客户端（Unity 数字孪生用）。
-+     * 由板卡守护任务按固定节拍调用；没有订阅者时立刻返回，开销只是一次函数调用。
-+     */
-+    void PushTelemetry();
-+
- private:
--    static constexpr int kMaxSockets = 5;
--    static constexpr size_t kMaxMessageLen = 1024;
-+    static constexpr int kMaxSockets = 8;
-+    static constexpr size_t kMaxMessageLen = 2048;
-+    static constexpr int kDefaultTelemetryHz = 20;
-+    static constexpr int kMaxTelemetryHz = 30;
- 
-+    // 每个 WS 客户端单独记一个订阅位：手机网页不订阅，就不会被 20 Hz 快照刷屏。
-+    struct Client {
-+        int fd = 0;
-+        bool telemetry = false;
-+    };
-+
-     static esp_err_t RootHandler(httpd_req_t* req);
-     static esp_err_t StyleHandler(httpd_req_t* req);
-     static esp_err_t ScriptHandler(httpd_req_t* req);
-@@ -61,8 +77,15 @@
-     void SendTrimState(httpd_req_t* req);
-     void HandleSpeed(httpd_req_t* req, const cJSON* root);
-     void SendSpeedState(httpd_req_t* req);
-+    void HandleTelemetry(httpd_req_t* req, const cJSON* root);
-     void BroadcastJson(const std::string& message);
- 
-+    // 姿态快照：一次遍历拼出完整 JSON（不走 cJSON，省堆也省 CPU）。
-+    std::string BuildTelemetryJson() const;
-+    void BroadcastTelemetry(const std::string& message);
-+    bool HasTelemetryClients() const;
-+    void SetClientTelemetry(int fd, bool enabled);
-+
-     static void SendText(httpd_req_t* req, const std::string& message);
-     void AddClient(int fd);
-     void RemoveClient(int fd);
-@@ -72,7 +95,15 @@
-     caiyu::Actionments* actionments_ = nullptr;
-     int port_ = 80;
-     httpd_handle_t server_ = nullptr;
--    int clients_[kMaxSockets] = {};
-+
-+    mutable std::mutex client_mutex_;
-+    Client clients_[kMaxSockets] = {};
-+    int telemetry_hz_ = kDefaultTelemetryHz;
-+    uint32_t last_telemetry_ms_ = 0;
-+
-+    // WS 帧缓冲提到成员里，避免 2 KB 数组压在 httpd 任务的栈上。
-+    uint8_t rx_buffer_[kMaxMessageLen + 1] = {};
-+
-     DeviceState last_chat_state_ = kDeviceStateUnknown;
- 
-     static CaiyuWebServer* instance_;
---- a/main/boards/caiyu-c3/caiyu_web_server.cc
-+++ b/main/boards/caiyu-c3/caiyu_web_server.cc
-@@ -2,6 +2,7 @@
- 
- #include <esp_app_desc.h>
  #include <esp_log.h>
-+#include <esp_timer.h>
- #include <freertos/FreeRTOS.h>
- #include <freertos/task.h>
++#include <esp_err.h>
+ #include <cmath>
+ #include <cstdint>
+ #include <cstring>
+@@ -133,16 +134,41 @@ NoAudioCodecSimplex::NoAudioCodecSimplex(int input_sample_rate, int output_sampl
+     };
+     ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx_handle_, &std_cfg));
  
-@@ -49,6 +50,9 @@
-         cJSON_AddItemToArray(actions, cJSON_CreateString(caiyu::Actionments::ActionName(index)));
-     }
- 
-+    // 能力位：客户端据此判断能否订阅姿态遥测。
-+    cJSON_AddBoolToObject(root, "telemetry", true);
+-    // Create a new channel for MIC
+-    chan_cfg.id = XIAOZHI_I2S_PORT(1);
+-    ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, nullptr, &rx_handle_));
+-    std_cfg.clk_cfg.sample_rate_hz = (uint32_t)input_sample_rate_;
+-    std_cfg.gpio_cfg.bclk = mic_sck;
+-    std_cfg.gpio_cfg.ws = mic_ws;
+-    std_cfg.gpio_cfg.dout = I2S_GPIO_UNUSED;
+-    std_cfg.gpio_cfg.din = mic_din;
+-    ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx_handle_, &std_cfg));
+-    ESP_LOGI(TAG, "Simplex channels created");
++    // ---- 麦克风通道 ----
++    //
++    // ESP32-C3 只有 **一个** I2S 控制器（SOC_I2S_NUM == 1，驱动里校验
++    // `chan_cfg->id < I2S_LL_GET(INST_NUM)`）。原来的代码在这里要 port 1，
++    // 必然返回 ESP_ERR_INVALID_ARG("invalid I2S port id")，而 ESP_ERROR_CHECK
++    // 会 abort → 整个固件进入重启循环，连 Unity 数字孪生要用的遥测都起不来。
++    //
++    // 处理方式：失败时降级为"只有扬声器、没有麦克风"，绝不让固件崩。
++    // （本板硬件是 I2S 麦克风 INMP441/ICS43434 + I2S 功放，在同一颗 C3 上
++    //   无法同时占用两个 I2S 控制器，所以录音本质上需要另行设计。）
++    chan_cfg.id = I2S_NUM_AUTO;
++    esp_err_t mic_err = i2s_new_channel(&chan_cfg, nullptr, &rx_handle_);
++    if (mic_err != ESP_OK) {
++        rx_handle_ = nullptr;
++        ESP_LOGW(TAG, "mic channel unavailable (%s): ESP32-C3 has a single I2S controller; audio input disabled",
++                 esp_err_to_name(mic_err));
++    } else {
++        std_cfg.clk_cfg.sample_rate_hz = (uint32_t)input_sample_rate_;
++        std_cfg.gpio_cfg.bclk = mic_sck;
++        std_cfg.gpio_cfg.ws = mic_ws;
++        std_cfg.gpio_cfg.dout = I2S_GPIO_UNUSED;
++        std_cfg.gpio_cfg.din = mic_din;
++        mic_err = i2s_channel_init_std_mode(rx_handle_, &std_cfg);
++        if (mic_err != ESP_OK) {
++            i2s_del_channel(rx_handle_);
++            rx_handle_ = nullptr;
++            ESP_LOGW(TAG, "mic init failed (%s); audio input disabled", esp_err_to_name(mic_err));
++        }
++    }
 +
-     char* text = cJSON_PrintUnformatted(root);
-     std::string message = (text != nullptr) ? text : R"({"type":"hello"})";
-     if (text != nullptr) {
-@@ -119,8 +123,37 @@
-     free(job);
++    if (rx_handle_ != nullptr) {
++        ESP_LOGI(TAG, "Simplex channels created");
++    } else {
++        ESP_LOGW(TAG, "Simplex: speaker only, no microphone");
++    }
  }
  
-+// 把一条文本帧异步派发给给定的 fd 列表（0 表示空槽）。调用方负责先把 fd 快照出来，
-+// 避免在持锁状态下 malloc / 排 work。
-+void SendJsonToFds(httpd_handle_t server, const int* fds, size_t count, const std::string& message) {
-+    if (server == nullptr) {
+ NoAudioCodecSimplex::NoAudioCodecSimplex(int input_sample_rate, int output_sample_rate, gpio_num_t spk_bclk, gpio_num_t spk_ws, gpio_num_t spk_dout, i2s_std_slot_mask_t spk_slot_mask, gpio_num_t mic_sck, gpio_num_t mic_ws, gpio_num_t mic_din, i2s_std_slot_mask_t mic_slot_mask){
+@@ -239,6 +265,12 @@ int NoAudioCodec::Write(const int16_t* data, int samples) {
+ }
+ 
+ int NoAudioCodec::Read(int16_t* dest, int samples) {
++    // 麦克风通道创建失败时（ESP32-C3 单 I2S），这里返回静音而不是访问空句柄。
++    if (rx_handle_ == nullptr) {
++        std::memset(dest, 0, static_cast<size_t>(samples) * sizeof(int16_t));
++        return 0;
++    }
++
+     size_t bytes_read;
+     constexpr uint32_t kReadTimeoutMs = 200;
+ 
+@@ -257,6 +289,11 @@ int NoAudioCodec::Read(int16_t* dest, int samples) {
+ 
+ void NoAudioCodec::EnableInput(bool enable) {
+     std::lock_guard<std::mutex> lock(data_if_mutex_);
++    // 麦克风不可用时直接忽略，避免对空句柄调用 i2s_channel_enable/disable。
++    if (rx_handle_ == nullptr) {
++        AudioCodec::EnableInput(enable);
 +        return;
 +    }
-+    for (size_t i = 0; i < count; ++i) {
-+        if (fds[i] == 0) {
-+            continue;
-+        }
-+        auto* job = static_cast<ChatBroadcastJob*>(malloc(sizeof(ChatBroadcastJob)));
-+        auto* payload = static_cast<char*>(malloc(message.size()));
-+        if (job == nullptr || payload == nullptr) {
-+            free(job);
-+            free(payload);
-+            continue;
-+        }
-+        memcpy(payload, message.c_str(), message.size());
-+        job->server = server;
-+        job->fd = fds[i];
-+        job->payload = payload;
-+        job->len = message.size();
-+        if (httpd_queue_work(server, ChatBroadcastJobFn, job) != ESP_OK) {
-+            free(payload);
-+            free(job);
-+        }
-+    }
- }
- 
-+}
-+
- CaiyuWebServer::CaiyuWebServer(CaiyuDisplay* display, StripController* strip,
-                                caiyu::Actionments* actionments, int port)
-     : display_(display), strip_(strip), actionments_(actionments), port_(port) {
-@@ -180,7 +213,14 @@
-     }
-     httpd_stop(server_);
-     server_ = nullptr;
--    memset(clients_, 0, sizeof(clients_));
-+    {
-+        std::lock_guard<std::mutex> lock(client_mutex_);
-+        for (auto& client : clients_) {
-+            client.fd = 0;
-+            client.telemetry = false;
-+        }
-+        last_telemetry_ms_ = 0;
-+    }
-     ESP_LOGI(TAG, "control page stopped");
- }
- 
-@@ -211,14 +251,16 @@
- }
- 
- void CaiyuWebServer::AddClient(int fd) {
--    for (int& slot : clients_) {
--        if (slot == fd) {
-+    std::lock_guard<std::mutex> lock(client_mutex_);
-+    for (auto& client : clients_) {
-+        if (client.fd == fd) {
-             return;
-         }
-     }
--    for (int& slot : clients_) {
--        if (slot == 0) {
--            slot = fd;
-+    for (auto& client : clients_) {
-+        if (client.fd == 0) {
-+            client.fd = fd;
-+            client.telemetry = false;
-             ESP_LOGI(TAG, "client connected: %d", fd);
-             return;
-         }
-@@ -227,24 +269,53 @@
- }
- 
- void CaiyuWebServer::RemoveClient(int fd) {
--    for (int& slot : clients_) {
--        if (slot == fd) {
--            slot = 0;
-+    std::lock_guard<std::mutex> lock(client_mutex_);
-+    for (auto& client : clients_) {
-+        if (client.fd == fd) {
-+            client.fd = 0;
-+            client.telemetry = false;
-             ESP_LOGI(TAG, "client closed: %d", fd);
-             return;
-         }
-     }
- }
- 
-+void CaiyuWebServer::SetClientTelemetry(int fd, bool enabled) {
-+    std::lock_guard<std::mutex> lock(client_mutex_);
-+    for (auto& client : clients_) {
-+        if (client.fd == fd) {
-+            if (client.telemetry != enabled) {
-+                client.telemetry = enabled;
-+                ESP_LOGI(TAG, "fd %d telemetry %s", fd, enabled ? "on" : "off");
-+            }
-+            if (!enabled) {
-+                last_telemetry_ms_ = 0;
-+            }
-+            return;
-+        }
-+    }
-+}
-+
- bool CaiyuWebServer::HasClients() const {
--    for (int fd : clients_) {
--        if (fd != 0) {
-+    std::lock_guard<std::mutex> lock(client_mutex_);
-+    for (const auto& client : clients_) {
-+        if (client.fd != 0) {
-             return true;
-         }
-     }
-     return false;
- }
- 
-+bool CaiyuWebServer::HasTelemetryClients() const {
-+    std::lock_guard<std::mutex> lock(client_mutex_);
-+    for (const auto& client : clients_) {
-+        if (client.fd != 0 && client.telemetry) {
-+            return true;
-+        }
-+    }
-+    return false;
-+}
-+
- void CaiyuWebServer::SyncChatState() {
-     const DeviceState state = Application::GetInstance().GetDeviceState();
-     if (state == last_chat_state_) {
-@@ -263,27 +334,28 @@
-     if (server_ == nullptr) {
+     if (enable == input_enabled_) {
          return;
      }
--    for (int fd : clients_) {
--        if (fd == 0) {
--            continue;
--        }
--        auto* job = static_cast<ChatBroadcastJob*>(malloc(sizeof(ChatBroadcastJob)));
--        auto* payload = static_cast<char*>(malloc(message.size()));
--        if (job == nullptr || payload == nullptr) {
--            free(job);
--            free(payload);
--            continue;
-+    int fds[kMaxSockets] = {};
-+    {
-+        std::lock_guard<std::mutex> lock(client_mutex_);
-+        for (int i = 0; i < kMaxSockets; ++i) {
-+            fds[i] = clients_[i].fd;
+diff --git a/main/boards/caiyu-c3/caiyu_actionments.cc b/main/boards/caiyu-c3/caiyu_actionments.cc
+index 93c65b1..35f3d0a 100644
+--- a/main/boards/caiyu-c3/caiyu_actionments.cc
++++ b/main/boards/caiyu-c3/caiyu_actionments.cc
+@@ -754,9 +754,9 @@ void Actionments::SetDrive(DriveDirection direction) {
          }
--        memcpy(payload, message.c_str(), message.size());
--        job->server = server_;
--        job->fd = fd;
--        job->payload = payload;
--        job->len = message.size();
--        if (httpd_queue_work(server_, ChatBroadcastJobFn, job) != ESP_OK) {
--            free(payload);
--            free(job);
-+    }
-+    SendJsonToFds(server_, fds, static_cast<size_t>(kMaxSockets), message);
-+}
-+
-+void CaiyuWebServer::BroadcastTelemetry(const std::string& message) {
-+    if (server_ == nullptr) {
-+        return;
-+    }
-+    int fds[kMaxSockets] = {};
-+    {
-+        std::lock_guard<std::mutex> lock(client_mutex_);
-+        for (int i = 0; i < kMaxSockets; ++i) {
-+            fds[i] = clients_[i].telemetry ? clients_[i].fd : 0;
-         }
+         drive_ = direction;
      }
-+    SendJsonToFds(server_, fds, static_cast<size_t>(kMaxSockets), message);
+-    if (direction != DriveDirection::kNone) {
+-        abort_ = true;
+-    }
++    // 换方向要立刻打断当前步态；松开摇杆（kNone）同样要打断，否则要等这一轮
++    // 8 帧跑完（约 1.2 s）才停下，Unity 那边会觉得"手松了狗还在走"。
++    abort_ = true;
+     ESP_LOGI(TAG, "drive: %s", DriveName(direction));
  }
  
- esp_err_t CaiyuWebServer::WsHandler(httpd_req_t* req) {
-@@ -323,14 +395,13 @@
-         return ESP_OK;
-     }
- 
--    uint8_t payload[kMaxMessageLen + 1];
--    frame.payload = payload;
-+    frame.payload = rx_buffer_;
-     err = httpd_ws_recv_frame(req, &frame, frame.len);
-     if (err != ESP_OK) {
-         return err;
-     }
--    payload[frame.len] = '\0';
--    HandleMessage(req, reinterpret_cast<const char*>(payload), frame.len);
-+    rx_buffer_[frame.len] = '\0';
-+    HandleMessage(req, reinterpret_cast<const char*>(rx_buffer_), frame.len);
-     return ESP_OK;
- }
- 
-@@ -363,6 +434,10 @@
-         HandleTrim(req, root);
-     } else if (strcmp(type->valuestring, "speed") == 0) {
-         HandleSpeed(req, root);
-+    } else if (strcmp(type->valuestring, "telemetry") == 0) {
-+        HandleTelemetry(req, root);
-+    } else if (strcmp(type->valuestring, "snapshot") == 0) {
-+        SendText(req, BuildTelemetryJson());
-     } else if (strcmp(type->valuestring, "ping") == 0) {
-         const cJSON* stamp = cJSON_GetObjectItem(root, "t");
-         cJSON* pong = cJSON_CreateObject();
-@@ -619,6 +694,124 @@
-     cJSON_Delete(state);
- }
- 
-+std::string CaiyuWebServer::BuildTelemetryJson() const {
-+    std::string json;
-+    json.reserve(320);
-+
-+    const DeviceState state = Application::GetInstance().GetDeviceState();
-+
-+    json += "{\"type\":\"telemetry\",\"t\":";
-+    json += std::to_string(static_cast<uint32_t>(esp_timer_get_time() / 1000));
-+    json += ",\"state\":\"";
-+    json += DeviceStateMachine::GetStateName(state);
-+    json += "\",\"voice\":";
-+    json += Application::GetInstance().IsVoiceDetected() ? "true" : "false";
-+
-+    if (display_ != nullptr) {
-+        json += ",\"emotion\":\"";
-+        json += caiyu::EmotionToName(display_->current_emotion());
-+        json += '"';
-+    }
-+
-+    if (actionments_ != nullptr) {
-+        json += ",\"action\":\"";
-+        json += caiyu::Actionments::ActionName(actionments_->current());
-+        json += "\",\"busy\":";
-+        json += actionments_->busy() ? "true" : "false";
-+        json += ",\"drive\":\"";
-+        json += caiyu::Actionments::DriveName(actionments_->drive());
-+        json += "\",\"speed\":";
-+        json += std::to_string(actionments_->speed_percent());
-+
-+        json += ",\"legs\":[";
-+        for (int i = 0; i < caiyu::kLegCount; ++i) {
-+            if (i != 0) {
-+                json += ',';
-+            }
-+            json += std::to_string(actionments_->leg_angle(i));
-+        }
-+        json += ']';
-+
-+        json += ",\"trims\":[";
-+        for (int i = 0; i < caiyu::kLegCount; ++i) {
-+            if (i != 0) {
-+                json += ',';
-+            }
-+            json += std::to_string(actionments_->leg_trim(i));
-+        }
-+        json += ']';
-+    }
-+
-+    if (strip_ != nullptr) {
-+        uint8_t r = 0;
-+        uint8_t g = 0;
-+        uint8_t b = 0;
-+        strip_->GetColor(r, g, b);
-+
-+        json += ",\"lamp\":{\"on\":";
-+        json += strip_->IsOn() ? "true" : "false";
-+        json += ",\"mode\":";
-+        json += std::to_string(strip_->Mode());
-+        json += ",\"brightness\":";
-+        json += std::to_string(static_cast<int>(strip_->Brightness()));
-+        json += ",\"speed\":";
-+        json += std::to_string(strip_->speed_percent());
-+        json += ",\"r\":";
-+        json += std::to_string(static_cast<int>(r));
-+        json += ",\"g\":";
-+        json += std::to_string(static_cast<int>(g));
-+        json += ",\"b\":";
-+        json += std::to_string(static_cast<int>(b));
-+        json += '}';
-+    }
-+
-+    json += '}';
-+    return json;
-+}
-+
-+void CaiyuWebServer::PushTelemetry() {
-+    if (!HasTelemetryClients()) {
-+        return;
-+    }
-+
-+    const int hz = (telemetry_hz_ > 0) ? telemetry_hz_ : kDefaultTelemetryHz;
-+    const uint32_t interval_ms = static_cast<uint32_t>(1000 / hz);
-+    const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);
-+    if (last_telemetry_ms_ != 0 && (now_ms - last_telemetry_ms_) < interval_ms) {
-+        return;
-+    }
-+    last_telemetry_ms_ = now_ms;
-+
-+    BroadcastTelemetry(BuildTelemetryJson());
-+}
-+
-+void CaiyuWebServer::HandleTelemetry(httpd_req_t* req, const cJSON* root) {
-+    const int fd = httpd_req_to_sockfd(req);
-+
-+    const cJSON* enable = cJSON_GetObjectItem(root, "enable");
-+    const bool off = cJSON_IsBool(enable) && !cJSON_IsTrue(enable);
-+
-+    if (off) {
-+        SetClientTelemetry(fd, false);
-+    } else {
-+        const cJSON* hz_item = cJSON_GetObjectItem(root, "hz");
-+        if (cJSON_IsNumber(hz_item)) {
-+            int hz = hz_item->valueint;
-+            if (hz < 1) {
-+                hz = 1;
-+            } else if (hz > kMaxTelemetryHz) {
-+                hz = kMaxTelemetryHz;
-+            }
-+            telemetry_hz_ = hz;
-+        }
-+        AddClient(fd);
-+        SetClientTelemetry(fd, true);
-+    }
-+
-+    // 无论订阅还是退订，都先回一帧当前姿态：Unity 连上后立刻有初始位形。
-+    SendText(req, BuildTelemetryJson());
-+}
-+
- void CaiyuWebServer::SendText(httpd_req_t* req, const std::string& message) {
-     httpd_ws_frame_t frame = {};
-     frame.type = HTTPD_WS_TYPE_TEXT;
+diff --git a/main/boards/caiyu-c3/caiyu_c3_board.cc b/main/boards/caiyu-c3/caiyu_c3_board.cc
+index 420de41..19ad885 100644
 --- a/main/boards/caiyu-c3/caiyu_c3_board.cc
 +++ b/main/boards/caiyu-c3/caiyu_c3_board.cc
-@@ -153,73 +153,90 @@
+@@ -153,73 +153,90 @@ private:
              board->web_server_ = new CaiyuWebServer(board->caiyu_display_, board->strip_,
                                                      board->actionments_);
  
@@ -492,21 +173,19 @@
 +                        if (!board->web_server_->started() && !board->web_server_->Start()) {
 +                            vTaskDelay(pdMS_TO_TICKS(10000));
 +                            continue;
-                         }
++                        }
 +                        if (!address_logged) {
 +                            const std::string ip = IpOfInterface("WIFI_STA_DEF");
 +                            if (!ip.empty()) {
 +                                ESP_LOGI(TAG, "control page: http://%s/", ip.c_str());
 +                                address_logged = true;
 +                            }
-+                        }
+                         }
                      }
 -                }
 -                board->RefreshPowerSaveLevel();
 -                board->web_server_->SyncChatState();
-+                    board->RefreshPowerSaveLevel();
-+                    board->web_server_->SyncChatState();
- 
+-
 -                const DeviceState state = Application::GetInstance().GetDeviceState();
 -                if (state != last_state) {
 -                    const bool was_talking = last_state == kDeviceStateConnecting ||
@@ -516,6 +195,9 @@
 -                        board->actionments_ != nullptr &&
 -                        board->actionments_->current() != caiyu::Actionments::Action::kSleep) {
 -                        board->actionments_->Request(caiyu::Actionments::Action::kSleep);
++                    board->RefreshPowerSaveLevel();
++                    board->web_server_->SyncChatState();
++
 +                    const DeviceState state = Application::GetInstance().GetDeviceState();
 +                    if (state != last_state) {
 +                        const bool was_talking = last_state == kDeviceStateConnecting ||
@@ -570,18 +252,579 @@
              }
          }, "caiyu_web", 3072, this, tskIDLE_PRIORITY + 2, nullptr);
      }
---- a/main/boards/caiyu-c3/caiyu_actionments.cc
-+++ b/main/boards/caiyu-c3/caiyu_actionments.cc
-@@ -754,9 +754,9 @@
-         }
-         drive_ = direction;
-     }
--    if (direction != DriveDirection::kNone) {
--        abort_ = true;
+diff --git a/main/boards/caiyu-c3/caiyu_web_server.cc b/main/boards/caiyu-c3/caiyu_web_server.cc
+index c0486a8..909c866 100644
+--- a/main/boards/caiyu-c3/caiyu_web_server.cc
++++ b/main/boards/caiyu-c3/caiyu_web_server.cc
+@@ -1,9 +1,10 @@
+-#include "caiyu_web_server.h"
++#include "caiyu_web_server.h"//引入头文件
+ 
+-#include <esp_app_desc.h>
+-#include <esp_log.h>
++#include <esp_app_desc.h>//读取固件版本信息
++#include <esp_log.h>//esp日志打印
++#include <esp_timer.h>
+ #include <freertos/FreeRTOS.h>
+-#include <freertos/task.h>
++#include <freertos/task.h>//FreeRTOS基础头文件
+ 
+ #include <cstdlib>
+ #include <cstring>
+@@ -13,9 +14,9 @@
+ #include "caiyu_display.h"
+ #include "caiyu_emotion.h"
+ #include "strip_controller.h"
+-
++//各种模块头文件
+ #define TAG "CaiyuWeb"
+-
++//日志标签
+ extern const uint8_t caiyu_index_html_start[] asm("_binary_caiyu_index_html_start");
+ extern const uint8_t caiyu_index_html_end[] asm("_binary_caiyu_index_html_end");
+ extern const uint8_t caiyu_style_css_start[] asm("_binary_caiyu_style_css_start");
+@@ -25,36 +26,39 @@ extern const uint8_t caiyu_app_js_end[] asm("_binary_caiyu_app_js_end");
+ extern const uint8_t caiyu_favicon_svg_start[] asm("_binary_caiyu_favicon_svg_start");
+ extern const uint8_t caiyu_favicon_svg_end[] asm("_binary_caiyu_favicon_svg_end");
+ 
+-CaiyuWebServer* CaiyuWebServer::instance_ = nullptr;
++CaiyuWebServer* CaiyuWebServer::instance_ = nullptr;//单例静态指针，全局只有一份
+ 
+ namespace {
+ 
+-std::string BuildHelloMessage() {
+-    cJSON* root = cJSON_CreateObject();
+-    cJSON_AddStringToObject(root, "type", "hello");
+-    cJSON_AddStringToObject(root, "board", BOARD_TYPE);
+-    const esp_app_desc_t* app = esp_app_get_description();
+-    cJSON_AddStringToObject(root, "firmware", (app != nullptr) ? app->version : "unknown");
++std::string BuildHelloMessage() {//构建一条json消息，告诉前端板子型号、固件版本、表情、动作
++    cJSON* root = cJSON_CreateObject();//创建json对象
++    cJSON_AddStringToObject(root, "type", "hello");//增加字段hello，用于与前端握手
++    cJSON_AddStringToObject(root, "board", BOARD_TYPE);//告诉板子型号
++    const esp_app_desc_t* app = esp_app_get_description();//拿到固件信息
++    cJSON_AddStringToObject(root, "firmware", (app != nullptr) ? app->version : "unknown");//固件版本号
+ 
+-    cJSON* emotions = cJSON_AddArrayToObject(root, "emotions");
++    cJSON* emotions = cJSON_AddArrayToObject(root, "emotions");//创建数组存表情
+     size_t count = 0;
+-    const caiyu::EmotionNameEntry* table = caiyu::EmotionNameTable(&count);
++    const caiyu::EmotionNameEntry* table = caiyu::EmotionNameTable(&count);//拿到表情表
+     for (size_t i = 0; i < count; ++i) {
+         cJSON_AddItemToArray(emotions, cJSON_CreateString(table[i].name));
 -    }
-+    // 换方向要立刻打断当前步态；松开摇杆（kNone）同样要打断，否则要等这一轮
-+    // 8 帧跑完（约 1.2 s）才停下，Unity 那边会觉得"手松了狗还在走"。
-+    abort_ = true;
-     ESP_LOGI(TAG, "drive: %s", DriveName(direction));
++    }//循环塞进数组，用于前端加载表情选项
+ 
+-    cJSON* actions = cJSON_AddArrayToObject(root, "actions");
++    cJSON* actions = cJSON_AddArrayToObject(root, "actions");//创建动作数组
+     for (size_t i = 0; i < static_cast<size_t>(caiyu::Actionments::Action::kCount); ++i) {
+         const auto index = static_cast<caiyu::Actionments::Action>(i);
+         cJSON_AddItemToArray(actions, cJSON_CreateString(caiyu::Actionments::ActionName(index)));
+-    }
++    }//同理
++
++    // 能力位：客户端据此判断能否订阅姿态遥测。
++    cJSON_AddBoolToObject(root, "telemetry", true);
+ 
+     char* text = cJSON_PrintUnformatted(root);
+     std::string message = (text != nullptr) ? text : R"({"type":"hello"})";
+     if (text != nullptr) {
+         cJSON_free(text);
+     }
+-    cJSON_Delete(root);
++    cJSON_Delete(root);//销毁对象，防止内存泄漏
+     return message;
  }
  
+@@ -75,14 +79,14 @@ uint8_t JsonByte(const cJSON* root, const char* key, uint8_t fallback) {
+     return (value > 255) ? static_cast<uint8_t>(255) : static_cast<uint8_t>(value);
+ }
+ 
+-std::string BuildChatStateMessage(DeviceState state) {
++std::string BuildChatStateMessage(DeviceState state) {//构建设备状态json，告诉前端狗现在是什么状态
+     std::string message = R"({"type":"chat","state":")";
+     message += DeviceStateMachine::GetStateName(state);
+     message += "\"}";
+     return message;
+ }
+ 
+-std::string BuildTrimMessage(const int trims[], int max_trim, bool dirty) {
++std::string BuildTrimMessage(const int trims[], int max_trim, bool dirty) {//构建微调状态消息
+     std::string message = R"({"type":"trim","trims":[)";
+     for (int i = 0; i < caiyu::kLegCount; ++i) {
+         if (i != 0) {
+@@ -98,35 +102,64 @@ std::string BuildTrimMessage(const int trims[], int max_trim, bool dirty) {
+     return message;
+ }
+ 
+-struct ChatBroadcastJob {
++struct ChatBroadcastJob {//广播任务的数据包结构体，要发给那个客户端，数据，长度
+     httpd_handle_t server;
+     int fd;
+     char* payload;
+     size_t len;
+ };
+ 
+-void ChatBroadcastJobFn(void* arg) {
++void ChatBroadcastJobFn(void* arg) {//拿到传入的jbo结构体
+     auto* job = static_cast<ChatBroadcastJob*>(arg);
+-    if (httpd_ws_get_fd_info(job->server, job->fd) == HTTPD_WS_CLIENT_WEBSOCKET) {
++    if (httpd_ws_get_fd_info(job->server, job->fd) == HTTPD_WS_CLIENT_WEBSOCKET) //判断是否有这个客户端{
+         httpd_ws_frame_t frame = {};
+         frame.type = HTTPD_WS_TYPE_TEXT;
+         frame.final = true;
+         frame.payload = reinterpret_cast<uint8_t*>(job->payload);
+         frame.len = job->len;
+-        httpd_ws_send_frame_async(job->server, job->fd, &frame);
++        httpd_ws_send_frame_async(job->server, job->fd, &frame);//异步发送这条消息
+     }
+     free(job->payload);
+-    free(job);
++    free(job);//释放内存
+ }
+ 
++// 把一条文本帧异步派发给给定的 fd 列表（0 表示空槽）。调用方负责先把 fd 快照出来，
++// 避免在持锁状态下 malloc / 排 work。
++void SendJsonToFds(httpd_handle_t server, const int* fds, size_t count, const std::string& message) {
++    if (server == nullptr) {
++        return;
++    }
++    for (size_t i = 0; i < count; ++i) {
++        if (fds[i] == 0) {
++            continue;
++        }
++        auto* job = static_cast<ChatBroadcastJob*>(malloc(sizeof(ChatBroadcastJob)));
++        auto* payload = static_cast<char*>(malloc(message.size()));
++        if (job == nullptr || payload == nullptr) {
++            free(job);
++            free(payload);
++            continue;
++        }
++        memcpy(payload, message.c_str(), message.size());
++        job->server = server;
++        job->fd = fds[i];
++        job->payload = payload;
++        job->len = message.size();
++        if (httpd_queue_work(server, ChatBroadcastJobFn, job) != ESP_OK) {
++            free(payload);
++            free(job);
++        }
++    }
+ }
+ 
++}
++//构造函数，接受模块指针，保存变量，指向自己
+ CaiyuWebServer::CaiyuWebServer(CaiyuDisplay* display, StripController* strip,
+                                caiyu::Actionments* actionments, int port)
+     : display_(display), strip_(strip), actionments_(actionments), port_(port) {
+     instance_ = this;
+ }
+-
++//析构函数
+ CaiyuWebServer::~CaiyuWebServer() {
+     Stop();
+     instance_ = nullptr;
+@@ -146,13 +179,13 @@ bool CaiyuWebServer::Start() {
+     config.recv_wait_timeout = 2;
+     config.send_wait_timeout = 2;
+     config.lru_purge_enable = true;
+-
++//配置信息
+     if (httpd_start(&server_, &config) != ESP_OK) {
+         ESP_LOGE(TAG, "httpd_start failed on port %d", port_);
+         server_ = nullptr;
+         return false;
+     }
+-
++//启动http服务器，失败打印日志，返回false
+     static const httpd_uri_t kRoutes[] = {
+         {.uri = "/", .method = HTTP_GET, .handler = RootHandler, .user_ctx = nullptr},
+         {.uri = "/index.html", .method = HTTP_GET, .handler = RootHandler, .user_ctx = nullptr},
+@@ -165,7 +198,7 @@ bool CaiyuWebServer::Start() {
+          .handler = WsHandler,
+          .user_ctx = nullptr,
+          .is_websocket = true},
+-    };
++    };//注册路由表
+     for (const auto& route : kRoutes) {
+         httpd_register_uri_handler(server_, &route);
+     }
+@@ -180,7 +213,14 @@ void CaiyuWebServer::Stop() {
+     }
+     httpd_stop(server_);
+     server_ = nullptr;
+-    memset(clients_, 0, sizeof(clients_));
++    {
++        std::lock_guard<std::mutex> lock(client_mutex_);
++        for (auto& client : clients_) {
++            client.fd = 0;
++            client.telemetry = false;
++        }
++        last_telemetry_ms_ = 0;
++    }
+     ESP_LOGI(TAG, "control page stopped");
+ }
+ 
+@@ -209,16 +249,18 @@ esp_err_t CaiyuWebServer::ScriptHandler(httpd_req_t* req) {
+ esp_err_t CaiyuWebServer::FaviconHandler(httpd_req_t* req) {
+     return SendEmbedded(req, "image/svg+xml", caiyu_favicon_svg_start, caiyu_favicon_svg_end);
+ }
+-
++//网页图标
+ void CaiyuWebServer::AddClient(int fd) {
+-    for (int& slot : clients_) {
+-        if (slot == fd) {
++    std::lock_guard<std::mutex> lock(client_mutex_);
++    for (auto& client : clients_) {
++        if (client.fd == fd) {
+             return;
+         }
+     }
+-    for (int& slot : clients_) {
+-        if (slot == 0) {
+-            slot = fd;
++    for (auto& client : clients_) {
++        if (client.fd == 0) {
++            client.fd = fd;
++            client.telemetry = false;
+             ESP_LOGI(TAG, "client connected: %d", fd);
+             return;
+         }
+@@ -227,18 +269,47 @@ void CaiyuWebServer::AddClient(int fd) {
+ }
+ 
+ void CaiyuWebServer::RemoveClient(int fd) {
+-    for (int& slot : clients_) {
+-        if (slot == fd) {
+-            slot = 0;
++    std::lock_guard<std::mutex> lock(client_mutex_);
++    for (auto& client : clients_) {
++        if (client.fd == fd) {
++            client.fd = 0;
++            client.telemetry = false;
+             ESP_LOGI(TAG, "client closed: %d", fd);
+             return;
+         }
+     }
+ }
+ 
++void CaiyuWebServer::SetClientTelemetry(int fd, bool enabled) {
++    std::lock_guard<std::mutex> lock(client_mutex_);
++    for (auto& client : clients_) {
++        if (client.fd == fd) {
++            if (client.telemetry != enabled) {
++                client.telemetry = enabled;
++                ESP_LOGI(TAG, "fd %d telemetry %s", fd, enabled ? "on" : "off");
++            }
++            if (!enabled) {
++                last_telemetry_ms_ = 0;
++            }
++            return;
++        }
++    }
++}
++
+ bool CaiyuWebServer::HasClients() const {
+-    for (int fd : clients_) {
+-        if (fd != 0) {
++    std::lock_guard<std::mutex> lock(client_mutex_);
++    for (const auto& client : clients_) {
++        if (client.fd != 0) {
++            return true;
++        }
++    }
++    return false;
++}//判断当前有没有网页客户端在线
++
++bool CaiyuWebServer::HasTelemetryClients() const {
++    std::lock_guard<std::mutex> lock(client_mutex_);
++    for (const auto& client : clients_) {
++        if (client.fd != 0 && client.telemetry) {
+             return true;
+         }
+     }
+@@ -253,37 +324,38 @@ void CaiyuWebServer::SyncChatState() {
+     last_chat_state_ = state;
+     ESP_LOGI(TAG, "device state: %s", DeviceStateMachine::GetStateName(state));
+     BroadcastChatState();
+-}
++}//同步整机状态，没变就不发送，状态变了保存状态，并广播给所有网页前端
+ 
+ void CaiyuWebServer::BroadcastChatState() {
+     BroadcastJson(BuildChatStateMessage(last_chat_state_));
+-}
++}//调用广播函数，把状态json发送给所有在线的前端
+ 
+ void CaiyuWebServer::BroadcastJson(const std::string& message) {
+     if (server_ == nullptr) {
+         return;
+     }
+-    for (int fd : clients_) {
+-        if (fd == 0) {
+-            continue;
+-        }
+-        auto* job = static_cast<ChatBroadcastJob*>(malloc(sizeof(ChatBroadcastJob)));
+-        auto* payload = static_cast<char*>(malloc(message.size()));
+-        if (job == nullptr || payload == nullptr) {
+-            free(job);
+-            free(payload);
+-            continue;
++    int fds[kMaxSockets] = {};
++    {
++        std::lock_guard<std::mutex> lock(client_mutex_);
++        for (int i = 0; i < kMaxSockets; ++i) {
++            fds[i] = clients_[i].fd;
+         }
+-        memcpy(payload, message.c_str(), message.size());
+-        job->server = server_;
+-        job->fd = fd;
+-        job->payload = payload;
+-        job->len = message.size();
+-        if (httpd_queue_work(server_, ChatBroadcastJobFn, job) != ESP_OK) {
+-            free(payload);
+-            free(job);
++    }
++    SendJsonToFds(server_, fds, static_cast<size_t>(kMaxSockets), message);
++}
++
++void CaiyuWebServer::BroadcastTelemetry(const std::string& message) {
++    if (server_ == nullptr) {
++        return;
++    }
++    int fds[kMaxSockets] = {};
++    {
++        std::lock_guard<std::mutex> lock(client_mutex_);
++        for (int i = 0; i < kMaxSockets; ++i) {
++            fds[i] = clients_[i].telemetry ? clients_[i].fd : 0;
+         }
+     }
++    SendJsonToFds(server_, fds, static_cast<size_t>(kMaxSockets), message);
+ }
+ 
+ esp_err_t CaiyuWebServer::WsHandler(httpd_req_t* req) {
+@@ -323,14 +395,13 @@ esp_err_t CaiyuWebServer::OnWebSocket(httpd_req_t* req) {
+         return ESP_OK;
+     }
+ 
+-    uint8_t payload[kMaxMessageLen + 1];
+-    frame.payload = payload;
++    frame.payload = rx_buffer_;
+     err = httpd_ws_recv_frame(req, &frame, frame.len);
+     if (err != ESP_OK) {
+         return err;
+     }
+-    payload[frame.len] = '\0';
+-    HandleMessage(req, reinterpret_cast<const char*>(payload), frame.len);
++    rx_buffer_[frame.len] = '\0';
++    HandleMessage(req, reinterpret_cast<const char*>(rx_buffer_), frame.len);
+     return ESP_OK;
+ }
+ 
+@@ -363,6 +434,10 @@ void CaiyuWebServer::HandleMessage(httpd_req_t* req, const char* data, size_t le
+         HandleTrim(req, root);
+     } else if (strcmp(type->valuestring, "speed") == 0) {
+         HandleSpeed(req, root);
++    } else if (strcmp(type->valuestring, "telemetry") == 0) {
++        HandleTelemetry(req, root);
++    } else if (strcmp(type->valuestring, "snapshot") == 0) {
++        SendText(req, BuildTelemetryJson());
+     } else if (strcmp(type->valuestring, "ping") == 0) {
+         const cJSON* stamp = cJSON_GetObjectItem(root, "t");
+         cJSON* pong = cJSON_CreateObject();
+@@ -618,6 +693,124 @@ void CaiyuWebServer::SendSpeedState(httpd_req_t* req) {
+     }
+     cJSON_Delete(state);
+ }
++//改动内容
++std::string CaiyuWebServer::BuildTelemetryJson() const {
++    std::string json;
++    json.reserve(320);//分配320字节内存
++
++    const DeviceState state = Application::GetInstance().GetDeviceState();
++
++    json += "{\"type\":\"telemetry\",\"t\":";//标记为遥测包，客户端受到来区分控制回复还是遥测数据
++    json += std::to_string(static_cast<uint32_t>(esp_timer_get_time() / 1000));
++    json += ",\"state\":\"";
++    json += DeviceStateMachine::GetStateName(state);//整机状态
++    json += "\",\"voice\":";
++    json += Application::GetInstance().IsVoiceDetected() ? "true" : "false";//是否检测到声音
++
++    if (display_ != nullptr) {//屏幕当前表情
++        json += ",\"emotion\":\"";
++        json += caiyu::EmotionToName(display_->current_emotion());
++        json += '"';
++    }
++
++    if (actionments_ != nullptr) {//步态控制其
++        json += ",\"action\":\"";//当前正在执行的动作
++        json += caiyu::Actionments::ActionName(actionments_->current());
++        json += "\",\"busy\":";//是否正在跑动作
++        json += actionments_->busy() ? "true" : "false";
++        json += ",\"drive\":\"";//行走方向
++        json += caiyu::Actionments::DriveName(actionments_->drive());
++        json += "\",\"speed\":";//速度百分比
++        json += std::to_string(actionments_->speed_percent());
++
++        json += ",\"legs\":[";//每条腿实时角度，unity里面拿到数组，直接驱动，用于与实物同步
++        for (int i = 0; i < caiyu::kLegCount; ++i) {
++            if (i != 0) {
++                json += ',';
++            }
++            json += std::to_string(actionments_->leg_angle(i));
++        }
++        json += ']';
++
++        json += ",\"trims\":[";//舵机校准偏移值，unity里面同步显示
++        for (int i = 0; i < caiyu::kLegCount; ++i) {
++            if (i != 0) {
++                json += ',';
++            }
++            json += std::to_string(actionments_->leg_trim(i));
++        }
++        json += ']';
++    }
++
++    if (strip_ != nullptr) {//灯带对象，开关、动画、亮度、动画速度、颜色等等
++        uint8_t r = 0;
++        uint8_t g = 0;
++        uint8_t b = 0;
++        strip_->GetColor(r, g, b);
++
++        json += ",\"lamp\":{\"on\":";
++        json += strip_->IsOn() ? "true" : "false";
++        json += ",\"mode\":";
++        json += std::to_string(strip_->Mode());
++        json += ",\"brightness\":";
++        json += std::to_string(static_cast<int>(strip_->Brightness()));
++        json += ",\"speed\":";
++        json += std::to_string(strip_->speed_percent());
++        json += ",\"r\":";
++        json += std::to_string(static_cast<int>(r));
++        json += ",\"g\":";
++        json += std::to_string(static_cast<int>(g));
++        json += ",\"b\":";
++        json += std::to_string(static_cast<int>(b));
++        json += '}';
++    }
++
++    json += '}';
++    return json;//返回拼好的json
++}
++//新增内容
++void CaiyuWebServer::PushTelemetry() {
++    if (!HasTelemetryClients()) {//无人订阅直接返回
++        return;
++    }
++
++    const int hz = (telemetry_hz_ > 0) ? telemetry_hz_ : kDefaultTelemetryHz;
++    const uint32_t interval_ms = static_cast<uint32_t>(1000 / hz);//算间隔20hz对应50ms
++    const uint32_t now_ms = static_cast<uint32_t>(esp_timer_get_time() / 1000);//没到时间直接跳过
++    if (last_telemetry_ms_ != 0 && (now_ms - last_telemetry_ms_) < interval_ms) {
++        return;
++    }
++    last_telemetry_ms_ = now_ms;
++
++    BroadcastTelemetry(BuildTelemetryJson());//组装json文件，发送给所有订阅者
++}
++//新增内容
++void CaiyuWebServer::HandleTelemetry(httpd_req_t* req, const cJSON* root) {
++    const int fd = httpd_req_to_sockfd(req);
++
++    const cJSON* enable = cJSON_GetObjectItem(root, "enable");
++    const bool off = cJSON_IsBool(enable) && !cJSON_IsTrue(enable);
++
++    if (off) {
++        SetClientTelemetry(fd, false);
++    } else {
++        const cJSON* hz_item = cJSON_GetObjectItem(root, "hz");
++        if (cJSON_IsNumber(hz_item)) {
++            int hz = hz_item->valueint;
++            if (hz < 1) {
++                hz = 1;
++            } else if (hz > kMaxTelemetryHz) {
++                hz = kMaxTelemetryHz;
++            }
++            telemetry_hz_ = hz;
++        }
++        AddClient(fd);
++        SetClientTelemetry(fd, true);
++    }
++
++    // 无论订阅还是退订，都先回一帧当前姿态：Unity 连上后立刻有初始位形。
++    SendText(req, BuildTelemetryJson());
++}
+ 
+ void CaiyuWebServer::SendText(httpd_req_t* req, const std::string& message) {
+     httpd_ws_frame_t frame = {};
+diff --git a/main/boards/caiyu-c3/caiyu_web_server.h b/main/boards/caiyu-c3/caiyu_web_server.h
+index 6d88ba5..092c8bb 100644
+--- a/main/boards/caiyu-c3/caiyu_web_server.h
++++ b/main/boards/caiyu-c3/caiyu_web_server.h
+@@ -5,6 +5,8 @@
+ #include <esp_http_server.h>
+ 
+ #include <cstddef>
++#include <cstdint>
++#include <mutex>
+ #include <string>
+ 
+ #include "device_state.h"
+@@ -32,9 +34,23 @@ public:
+ 
+     void SyncChatState();
+ 
++    /**
++     * 把一帧姿态快照推给"订阅了遥测"的客户端（Unity 数字孪生用）。
++     * 由板卡守护任务按固定节拍调用；没有订阅者时立刻返回，开销只是一次函数调用。
++     */
++    void PushTelemetry();
++
+ private:
+-    static constexpr int kMaxSockets = 5;
+-    static constexpr size_t kMaxMessageLen = 1024;
++    static constexpr int kMaxSockets = 8;
++    static constexpr size_t kMaxMessageLen = 2048;
++    static constexpr int kDefaultTelemetryHz = 20;
++    static constexpr int kMaxTelemetryHz = 30;
++
++    // 每个 WS 客户端单独记一个订阅位：手机网页不订阅，就不会被 20 Hz 快照刷屏。
++    struct Client {
++        int fd = 0;
++        bool telemetry = false;
++    };
+ 
+     static esp_err_t RootHandler(httpd_req_t* req);
+     static esp_err_t StyleHandler(httpd_req_t* req);
+@@ -61,8 +77,15 @@ private:
+     void SendTrimState(httpd_req_t* req);
+     void HandleSpeed(httpd_req_t* req, const cJSON* root);
+     void SendSpeedState(httpd_req_t* req);
++    void HandleTelemetry(httpd_req_t* req, const cJSON* root);
+     void BroadcastJson(const std::string& message);
+ 
++    // 姿态快照：一次遍历拼出完整 JSON（不走 cJSON，省堆也省 CPU）。
++    std::string BuildTelemetryJson() const;
++    void BroadcastTelemetry(const std::string& message);
++    bool HasTelemetryClients() const;
++    void SetClientTelemetry(int fd, bool enabled);
++
+     static void SendText(httpd_req_t* req, const std::string& message);
+     void AddClient(int fd);
+     void RemoveClient(int fd);
+@@ -72,7 +95,15 @@ private:
+     caiyu::Actionments* actionments_ = nullptr;
+     int port_ = 80;
+     httpd_handle_t server_ = nullptr;
+-    int clients_[kMaxSockets] = {};
++
++    mutable std::mutex client_mutex_;
++    Client clients_[kMaxSockets] = {};
++    int telemetry_hz_ = kDefaultTelemetryHz;
++    uint32_t last_telemetry_ms_ = 0;
++
++    // WS 帧缓冲提到成员里，避免 2 KB 数组压在 httpd 任务的栈上。
++    uint8_t rx_buffer_[kMaxMessageLen + 1] = {};
++
+     DeviceState last_chat_state_ = kDeviceStateUnknown;
+ 
+     static CaiyuWebServer* instance_;
