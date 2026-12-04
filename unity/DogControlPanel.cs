@@ -188,8 +188,7 @@ public class DogControlPanel : MonoBehaviour
                 ? new Color(1f, 0.62f, 0.55f, 1f)
                 : new Color(0.80f, 0.85f, 0.92f, 1f);
             GUILayout.Label(failed
-                ? "连不上：" + st + "
-检查设备是否上电、是否与电脑同一 Wi-Fi。"
+                ? "连不上：" + st + "\n检查设备是否上电、是否与电脑同一 Wi-Fi。"
                 : "填设备 IP 后点「连接」。IP 见设备屏幕上的二维码地址。");
             GUI.color = oldColor;
         }
