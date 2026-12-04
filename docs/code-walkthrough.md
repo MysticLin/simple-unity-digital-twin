@@ -27,7 +27,7 @@
 | 14 | `DogBenchmark.cs` | 333 | 量化评估（延迟/丢帧/同步误差） |
 | 15 | `DogStallDetector.cs` | 248 | 异常检测（堵转的间接判据） |
 | 16 | `DogLegDebug.cs` | 129 | 腿朝向诊断（把肉眼判断变数字） |
-| 附 | `firmware-telemetry.patch` | 587 | 固件遥测补丁（+332/−91） |
+| 附 | `firmware/digital-twin.patch` | 5 个文件 | 固件补丁（+413/−135，含单 I2S 音频降级） |
 
 ---
 
