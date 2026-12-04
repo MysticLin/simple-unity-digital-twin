@@ -12,7 +12,6 @@ public static class DogBuildMenu
 {
     // 如果主场景不是这个，改这里即可
     const string MainScene = "Assets/Dog.unity";
-    const string OutputPath = "Build/CaiYuDog.exe";
 
     [MenuItem("Tools/菜鱼狗/打包 Windows 版")]
     public static void BuildWindows()
@@ -23,10 +22,13 @@ public static class DogBuildMenu
             return;
         }
 
+        // 输出名跟随 Project Settings 里的 Product Name，改名不用动代码
+        string outputPath = "Build/" + Application.productName + ".exe";
+
         BuildPlayerOptions opts = new BuildPlayerOptions
         {
             scenes = new[] { MainScene },
-            locationPathName = OutputPath,
+            locationPathName = outputPath,
             target = BuildTarget.StandaloneWindows64,
             options = BuildOptions.None,
         };
@@ -34,8 +36,8 @@ public static class DogBuildMenu
         BuildReport report = BuildPipeline.BuildPlayer(opts);
         if (report.summary.result == BuildResult.Succeeded)
         {
-            Debug.Log("[菜鱼狗] 打包完成：" + OutputPath);
-            EditorUtility.RevealInFinder(OutputPath);
+            Debug.Log("[菜鱼狗] 打包完成：" + outputPath);
+            EditorUtility.RevealInFinder(outputPath);
         }
         else
         {

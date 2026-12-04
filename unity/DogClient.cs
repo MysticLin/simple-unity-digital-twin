@@ -422,7 +422,13 @@ public class DogClient : MonoBehaviour
 
     static string Quote(string s) => "\"" + (s ?? string.Empty).Replace("\"", string.Empty) + "\"";
 
-    void SendJson(string json) => _outbox.Enqueue(json);
+    void SendJson(string json)
+    {
+        // 没连接（或处于离线模拟）时直接丢弃：
+        // 否则 _outbox 只进不出，越点越涨，还会让人误以为指令发不出去是"卡了"
+        if (offlineSimulation || !Connected) return;
+        _outbox.Enqueue(json);
+    }
 
     // ------------------------------------------------------------------ 延迟探测（ping/pong）
 

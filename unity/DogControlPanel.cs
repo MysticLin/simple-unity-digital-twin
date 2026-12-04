@@ -15,6 +15,8 @@ public class DogControlPanel : MonoBehaviour
 {
     [Header("引用")]
     public DogClient client;
+    [Tooltip("离线模拟时把面板指令转给它；留空则自动查找")]
+    public DogSimulator simulator;
 
     // 记住上次连过的 IP（打包后换网络不用每次重打）
     const string PrefKeyHost = "dog.twin.host";
@@ -101,6 +103,8 @@ public class DogControlPanel : MonoBehaviour
     void Awake()
     {
         if (client == null) client = GetComponent<DogClient>();
+        if (simulator == null) simulator = GetComponent<DogSimulator>();
+        if (simulator == null) simulator = FindObjectOfType<DogSimulator>();
         if (client != null && PlayerPrefs.HasKey(PrefKeyHost))
         {
             string saved = PlayerPrefs.GetString(PrefKeyHost, "");
@@ -187,7 +191,7 @@ public class DogControlPanel : MonoBehaviour
         GUILayout.EndHorizontal();
 
         GUILayout.Label(client.offlineSimulation
-            ? "当前：离线模拟（模拟器驱动）"
+            ? "当前：离线模拟（指令只作用于虚拟狗）"
             : "当前：" + client.deviceHost + (client.Connected ? "（已连）" : "（未连）"));
 
         // 未连接时给出可操作的提示，而不是只显示"未连"
@@ -256,7 +260,7 @@ public class DogControlPanel : MonoBehaviour
     void DrawActions()
     {
         GUILayout.Label("—— 动作 ——");
-        Grid(ActionLabels, 3, i => client.SendAction(ActionIds[i]));
+        Grid(ActionLabels, 3, i => PlayAction(ActionIds[i]));
         GUILayout.Space(4f);
     }
 
@@ -290,8 +294,36 @@ public class DogControlPanel : MonoBehaviour
     /// 注：这是本项目对固件做「松手立停」改动后引入的副作用。
     /// 彻底修复应在固件 Run() 里、调用 DoStand() 之前清 abort_（需重新烧录）。
     /// </summary>
+    /// <summary>发动作：连着设备就下发，离线就播给本地模拟器。</summary>
+    void PlayAction(string id)
+    {
+        if (client.offlineSimulation)
+        {
+            if (simulator != null) simulator.Play(id);
+            else Debug.LogWarning("[菜鱼狗] 离线模式但没有 DogSimulator，动作不会有效果");
+            return;
+        }
+        client.SendAction(id);
+    }
+
     void SendDrive(string dir)
     {
+        if (client.offlineSimulation)
+        {
+            if (simulator != null)
+            {
+                switch (dir)
+                {
+                    case "forward": simulator.Play("walk"); break;
+                    case "backward": simulator.Play("walk_back"); break;
+                    case "left": simulator.Play("turn_left"); break;
+                    case "right": simulator.Play("turn_right"); break;
+                    default: simulator.Play("stand"); break;
+                }
+            }
+            return;
+        }
+
         client.SendDrive(dir);
 
         if (dir == "none")
