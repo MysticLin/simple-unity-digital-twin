@@ -169,6 +169,18 @@ public class DogControlPanel : MonoBehaviour
         if (GUILayout.Button("连接")) ConnectTo(_hostInput);
         GUILayout.EndHorizontal();
 
+        // 端口：真机固定 80；用虚拟设备测试时可改成 8080 等
+        GUILayout.BeginHorizontal();
+        GUILayout.Label("端口", GUILayout.Width(34f));
+        string portStr = GUILayout.TextField(client.port.ToString(), GUILayout.Width(60f));
+        if (int.TryParse(portStr, out int pNew) && pNew > 0 && pNew < 65536 && pNew != client.port)
+        {
+            client.port = pNew;
+            if (client.Connected) ReconnectClient();
+        }
+        GUILayout.Label(client.port == 80 ? "（真机默认 80）" : "（自定义）");
+        GUILayout.EndHorizontal();
+
         GUILayout.BeginHorizontal();
         if (GUILayout.Button("断开（转离线）")) GoOffline();
         if (GUILayout.Button("重连")) ConnectTo(string.IsNullOrEmpty(_hostInput) ? client.deviceHost : _hostInput);
