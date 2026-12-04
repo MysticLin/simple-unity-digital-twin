@@ -16,6 +16,23 @@ public class DogControlPanel : MonoBehaviour
     [Header("引用")]
     public DogClient client;
 
+    // 记住上次连过的 IP（打包后换网络不用每次重打）
+    const string PrefKeyHost = "dog.twin.host";
+
+    /// <summary>
+    /// 打包后如果场景里漏了面板，这里兜底自动挂到 DogClient 所在物体上。
+    /// 场景里已经有面板时不会重复创建。
+    /// </summary>
+    [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
+    static void AutoBootstrap()
+    {
+        if (FindObjectOfType<DogControlPanel>() != null) return;
+        DogClient c = FindObjectOfType<DogClient>();
+        if (c == null) return;
+        DogControlPanel panel = c.gameObject.AddComponent<DogControlPanel>();
+        panel.client = c;
+    }
+
     [Header("界面")]
     public bool visible = true;
     public Rect panelRect = new Rect(12f, 12f, 268f, 660f);
@@ -84,6 +101,11 @@ public class DogControlPanel : MonoBehaviour
     void Awake()
     {
         if (client == null) client = GetComponent<DogClient>();
+        if (client != null && PlayerPrefs.HasKey(PrefKeyHost))
+        {
+            string saved = PlayerPrefs.GetString(PrefKeyHost, "");
+            if (!string.IsNullOrEmpty(saved)) client.deviceHost = saved;
+        }
     }
 
     void OnGUI()
@@ -156,6 +178,22 @@ public class DogControlPanel : MonoBehaviour
             ? "当前：离线模拟（模拟器驱动）"
             : "当前：" + client.deviceHost + (client.Connected ? "（已连）" : "（未连）"));
 
+        // 未连接时给出可操作的提示，而不是只显示"未连"
+        if (!client.offlineSimulation && !client.Connected)
+        {
+            string st = client.Status ?? "";
+            bool failed = st.Contains("异常") || st.Contains("失败") || st.Contains("拒绝");
+            Color oldColor = GUI.color;
+            GUI.color = failed
+                ? new Color(1f, 0.62f, 0.55f, 1f)
+                : new Color(0.80f, 0.85f, 0.92f, 1f);
+            GUILayout.Label(failed
+                ? "连不上：" + st + "
+检查设备是否上电、是否与电脑同一 Wi-Fi。"
+                : "填设备 IP 后点「连接」。IP 见设备屏幕上的二维码地址。");
+            GUI.color = oldColor;
+        }
+
         GUILayout.Space(6f);
     }
 
@@ -165,6 +203,8 @@ public class DogControlPanel : MonoBehaviour
         client.deviceHost = host.Trim();
         client.offlineSimulation = false;
         ReconnectClient();
+        PlayerPrefs.SetString(PrefKeyHost, client.deviceHost);
+        PlayerPrefs.Save();
         Debug.Log("[菜鱼狗] 连接 " + client.deviceHost);
     }
 
