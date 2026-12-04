@@ -874,7 +874,7 @@ Vector3 local = body.InverseTransformDirection(world.normalized);
 
 ---
 
-# 附：`firmware-telemetry.patch` —— 固件遥测补丁
+# 附：`firmware/digital-twin.patch` —— 固件遥测补丁
 
 ## 解决什么问题
 
@@ -931,7 +931,7 @@ httpd_ws_send_frame(...);
 | 论文章节 | 对应内容 |
 | --- | --- |
 | 4.1 系统架构 | 三端结构：固件（C3）/ 传输（WS）/ 孪生（Unity） |
-| 4.2 遥测协议 | 附：`firmware-telemetry.patch`；报文表见 `README.md` §3 |
+| 4.2 遥测协议 | 附：`firmware/digital-twin.patch`；报文表见 `README.md` §3 |
 | 4.3 姿态反解 | 第 2 节（Newell 法 + 世界旋转） |
 | 4.4 表情同步 | 第 5 节（SDF 圆角矩形 + 21 组参数） |
 | 4.5 模型自适应绑定 | 第 6 节（坐标约定测量 + 顺序重排 + 校验） |

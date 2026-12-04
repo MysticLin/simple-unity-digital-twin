@@ -34,12 +34,12 @@ idf.py -p COM5 flash monitor
 
 ## 用法 B：打补丁（保留你自己的其它改动）
 
-补丁在上一级目录：`../firmware-telemetry.patch`
+补丁在上一级目录：`digital-twin.patch`
 
 ```sh
 cd <你的仓库根目录>
-git apply --check ../firmware-telemetry.patch     # 先试，无声就是能打
-git apply          ../firmware-telemetry.patch
+git apply --check digital-twin.patch     # 先试，无声就是能打
+git apply          digital-twin.patch
 ```
 
 补丁相对**官方 main 分支**生成（commit 基线：Zohlz/xiaozhi-esp32-caiyudog @ main）。
