@@ -141,6 +141,11 @@ public class DogClient : MonoBehaviour
     /// </summary>
     void Awake()
     {
+        // 局域网设备绝对不能走系统代理：
+        // 很多人开着加速器/VPN（系统代理 127.0.0.1:7890），WebSocket 会去连代理，
+        // 表现为"点了连接一直卡在连接中"，既连不上也不报错。
+        try { System.Net.WebRequest.DefaultWebProxy = null; } catch { }
+
         const string key = "dog.twin.host";
         if (PlayerPrefs.HasKey(key))
         {
@@ -483,6 +488,20 @@ public class DogClient : MonoBehaviour
         enabled = true;
     }
 
+
+    /// <summary>
+    /// 把连接过程写进 persistentDataPath/conn.log，方便远程排查（玩家看不到控制台）。
+    /// </summary>
+    static void LogConn(string msg)
+    {
+        try
+        {
+            string path = System.IO.Path.Combine(Application.persistentDataPath, "conn.log");
+            System.IO.File.AppendAllText(path, System.DateTime.Now.ToString("HH:mm:ss.fff") + "  " + msg + "\n");
+        }
+        catch { }
+    }
+
     void SetStatus(string s)
     {
         if ((_statusPending ?? Status) == s) return;
@@ -498,6 +517,7 @@ public class DogClient : MonoBehaviour
         while (!token.IsCancellationRequested)
         {
             var ws = new ClientWebSocket();
+            try { ws.Options.Proxy = null; } catch { }   // 不走系统代理
             _ws = ws;
             _sendGate = new SemaphoreSlim(1, 1);
             using var connCts = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -505,8 +525,10 @@ public class DogClient : MonoBehaviour
             try
             {
                 SetStatus("连接中 " + deviceHost);
+                LogConn("尝试 ws://" + deviceHost + ":" + port + "/ws");
                 await ws.ConnectAsync(new Uri($"ws://{deviceHost}:{port}/ws"), token);
                 SetStatus("已连接");
+                LogConn("连接成功");
                 backoffMs = 500;
 
                 // 一上来就订阅，并把本地缓存清掉，避免用旧位形插值
@@ -526,6 +548,7 @@ public class DogClient : MonoBehaviour
             catch (Exception e)
             {
                 SetStatus("连接异常: " + e.Message);
+                LogConn("异常: " + e.GetType().Name + " | " + e.Message);
             }
             finally
             {

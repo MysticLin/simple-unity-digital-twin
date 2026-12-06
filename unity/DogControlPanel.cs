@@ -195,6 +195,9 @@ public class DogControlPanel : MonoBehaviour
             ? "当前：离线模拟（指令只作用于虚拟狗）"
             : "当前：" + client.deviceHost + (client.Connected ? "（已连）" : "（未连）"));
 
+        // 始终显示状态原文，方便远程排查到底卡在哪一步
+        GUILayout.Label("状态：" + (client.Status ?? "-"));
+
         // 未连接时给出可操作的提示，而不是只显示"未连"
         if (!client.offlineSimulation && !client.Connected)
         {
