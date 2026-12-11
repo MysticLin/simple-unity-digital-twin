@@ -149,7 +149,7 @@ Or copy the four files from `firmware/files/` over their counterparts.
 
 | Item | Note |
 | --- | --- |
-| **Audio input disabled** | ESP32-C3 has a single I2S controller; the board uses an I2S microphone plus an I2S amplifier at different rates, which cannot run simultaneously. The firmware now degrades gracefully instead of aborting at boot — speaker works, microphone does not. |
+| **Single-I2S conflict guard** | ESP32-C3 has a single I2S controller; the board uses an I2S microphone plus an I2S amplifier at different rates. The firmware guards audio-channel allocation failures so boot does not abort; on the real device, touch-triggered AI conversation and Unity pose sync were verified working together. |
 | Wake word | Not enabled in this configuration (`WakeNet: no`). |
 | Position is estimated | Telemetry carries no position; the client integrates drive commands, so drift accumulates over time. |
 | Smoothing is frame-rate dependent | Pose interpolation uses a fixed per-frame coefficient, so low frame rates lag more. Measured and documented, not fixed. |
